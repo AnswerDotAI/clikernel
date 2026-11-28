@@ -44,7 +44,7 @@ class Router:
         agent_idle=AGENT_IDLE,  # Seconds before closing an idle subagent session (0 or None disables)
     ):
         self.cfgdir,self.quiet,self.maxout,self.url,self.agent_idle = cfgdir,quiet,maxout,url,agent_idle
-        self.sessions,self.cur,self.inflight,self.child = {},{},{},None
+        self.sessions,self.cur,self.inflight,self.child,self._main_kernel = {},{},{},None,{}
         self._tmpdir,self._out_seq,self._conts,self._last = None,0,{},{}
         self._init_locks,self._agent_locks,self._agent_gen,self._last_used,self._reaper = {},{},{},{},None
 
@@ -130,6 +130,8 @@ def _page(data, offset, budget, mk_footer, full=False):
     body = tail[:end].decode('utf-8') + mk_footer(len(tail) - end)
     return (f'𝍁{body}𝍁' if full else body), offset + end
 
+def _full_body(t): return t[1:-1] if len(t) >= 2 and t[0] == '𝍁' and t[-1] == '𝍁' else None
+
 # %% ../nbs/01_mcp.ipynb #d3fc7e55
 @patch
 def _cap_text(self:Router, content, agent, note=''):
@@ -139,8 +141,8 @@ def _cap_text(self:Router, content, agent, note=''):
     joined = ''.join(b.get('text', '') for b in content if b['type'] == 'text')
     note_bytes = len(note.encode('utf-8')) + 1 if note else 0
     if len(joined.encode('utf-8')) + note_bytes <= self.maxout: return note_blk + content
-    full = joined.startswith('𝍁') and joined.endswith('𝍁') and len(joined) >= 2
-    data = (joined[1:-1] if full else joined).encode('utf-8')
+    body = _full_body(joined)
+    full, data = body is not None, (joined if body is None else body).encode('utf-8')
     if self._tmpdir is None: self._tmpdir = tempfile.TemporaryDirectory(prefix='clikernel-')
     self._out_seq += 1
     oid = str(self._out_seq)
@@ -176,8 +178,6 @@ def _cont(self:Router, agent, oid=None):
     return dict(content=[dict(type='text', text=chunk)])
 
 # %% ../nbs/01_mcp.ipynb #1cb7fe77
-def _full_body(t): return t[1:-1] if len(t) >= 2 and t[0] == '𝍁' and t[-1] == '𝍁' else None
-
 def _stack(blocks):
     "Combine MCP reply blocks in order, keeping `𝍁…𝍁` around the combined text if any text block is marked full."
     out = [dict(b) for b in blocks]
@@ -209,6 +209,7 @@ async def _send(self:Router, h, agent, msg):
         except httpx.HTTPStatusError as e:
             if e.response.status_code != 404: raise
             self.sessions.pop(key, None)
+            if agent is None: self._main_kernel.pop(h, None)
             s = await self.session(h, agent)
             self.inflight[rid] = s
             return s, await s.tr.send(msg)
@@ -217,17 +218,20 @@ async def _send(self:Router, h, agent, msg):
 
 @patch
 async def _parent_kernel(self:Router, h):
-    s = self.sessions.get((h, None))
-    if not s: return None
+    if not (s := self.sessions.get((h, None))): return None
+    if impl := self._main_kernel.get(h): return impl
     try: r = await s.call('list_kernels')
     except httpx.HTTPStatusError as e:
         if e.response.status_code != 404: raise
         self.sessions.pop((h, None), None)
+        self._main_kernel.pop(h, None)
         return None
     if r.get('isError'): return None
     txt = ''.join(b.get('text', '') for b in r.get('content', []) if b.get('type') == 'text')
     for line in txt.splitlines():
-        if line.endswith('<- current') and (m := re.search(r'\bkernel=(\S+)', line)): return m.group(1)
+        if line.endswith('<- current') and (m := re.search(r'\bkernel=(\S+)', line)):
+            self._main_kernel[h] = m.group(1)
+            return m.group(1)
     return None
 
 @patch
@@ -285,8 +289,11 @@ async def dispatch(self:Router, msg, requester=None):
                             res['result']['content'] = _stack(opened + res['result']['content'])
             finally: self.inflight.pop(id, None)
             if res and 'result' in res:
-                if has_host and tool in ('use_kernel', 'create') and not res['result'].get('isError'):
-                    self.cur[agent] = host
+                if not res['result'].get('isError'):
+                    if has_host and tool in ('use_kernel', 'create'): self.cur[agent] = host
+                    if agent is None and tool in ('create', 'use_kernel', 'delete_kernel'):
+                        if tool == 'create' and (k := args.get('kernel')): self._main_kernel[h] = k
+                        else: self._main_kernel.pop(h, None)
                 content = _cap_images(res['result']['content'])
                 note = ''.join(f'<note>\n{r.note}\n</note>\n' for r in fired) if fired and not self.quiet else ''
                 res['result']['content'] = self._cap_text(content, agent, note=note)
@@ -303,6 +310,7 @@ async def aclose(self:Router):
         with suppress(asyncio.CancelledError): await self._reaper
     sessions = list(self.sessions.values())
     self.sessions.clear()
+    self._main_kernel.clear()
     try: results = await asyncio.gather(*(s.aclose() for s in sessions), return_exceptions=True)
     finally:
         if self.child:

@@ -16,7 +16,7 @@ classifiers = [
 ]
 
 dependencies = [
-  "fastcore>=2.2.2",
+  "fastcore>=2.3.1",
   "jupyasyncclient>=0.2.32",
   "mcpmini>=0.0.5",
   "jupygate>=0.1.0",
