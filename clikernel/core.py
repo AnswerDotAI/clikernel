@@ -16,7 +16,7 @@ Docs: https://AnswerDotAI.github.io/clikernel/core.html.md"""
 __all__ = ['DEFAULT_URL', 'cfg_dir', 'gateways', 'resolve', 'startup_src', 'session_defaults', 'Gateway', 'default_gateway']
 
 # %% ../nbs/00_core.ipynb #2b3b7f4a
-import os, inspect, tomllib, httpx
+import os, inspect, httpx
 from contextlib import suppress
 from fastcore.utils import *
 from fastcore.xdg import xdg_config_home
@@ -34,7 +34,7 @@ def cfg_dir():
 def gateways(cfgdir=None):
     "Read named gateways as `{name: {url, token | token_env | token_file, verify}}` from `gateways.toml`."
     p = (Path(cfgdir) if cfgdir else cfg_dir())/'gateways.toml'
-    return tomllib.loads(p.read_text()).get('gateways', {}) if p.exists() else {}
+    return p.read_toml().get('gateways', {}) if p.exists() else {}
 
 def resolve(host='', cfgdir=None):
     "Resolve an empty host, URL, or configured gateway name to `(url, token, verify)`."
