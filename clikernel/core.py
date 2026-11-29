@@ -166,13 +166,15 @@ def _python_display(shell):
     shell.run_ast_nodes = run_ast_nodes
     shell.ast_node_interactivity = 'all'
 
+_PYTHON_DISPLAY_SRC = inspect.getsource(_python_display)
+
 
 def startup_src(
     cfgdir:str|Path=None, # Config directory checked for optional `startup.py` (default `cfg_dir()`)
 ) -> str:                 # Combined Python startup source sent to `jupygate`
     "Build Python display defaults followed by user `startup.py` source if present."
     d = Path(cfgdir) if cfgdir else cfg_dir()
-    parts = [inspect.getsource(_python_display) + '_python_display(get_ipython())\ndel _python_display']
+    parts = [_PYTHON_DISPLAY_SRC + '_python_display(get_ipython())\ndel _python_display']
     if (p := d/'startup.py').exists(): parts.append(_with_file(p.read_text(), p))
     return '\n'.join(parts)
 
