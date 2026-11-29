@@ -1,0 +1,323 @@
+import asyncio, os, re, shutil, tempfile
+from io import StringIO
+from itertools import count
+from pathlib import Path
+
+import httpx, httpx2, pytest
+from fastcore.utils import modified_env
+from jupyasyncclient import start_gateway
+from mcpmini.core import jreq, jtool
+
+from clikernel.cli import _MARKER, _read_block, _response
+from clikernel.core import DEFAULT_URL, Gateway, default_gateway, resolve, session_defaults
+from clikernel.mcp import HOSTED, MAXOUT, Router, _cap_images, _hook_response, _page, agent_input
+from clikernel.rules import RULES, scan
+
+
+def _fires(src, name): return any(r.name == name for r in scan(src))
+def _txt(r): return ''.join(c.get('text', '') for c in r['content'] if c['type'] == 'text')
+
+
+def test_rules():
+    assert scan('def broken(') == []
+    assert [r.name for r in RULES if r.block] == ['shell_escape', 'sys_path']
+
+    hit_read = ("Path('core.py').read_text()", "open('notes.txt').read()", "(d/'core.py').read_text()",
+        "print(Path('a.py').read_text())", "%nbrun ab12\nPath('f.py').read_text()")
+    quiet_read = ('lnhashview_file(p)', 'p.read_text()', 'open(p).read()', "Path('trace.jsonl').read_text()",
+        "open(d/'rows.csv').read()", "yaml.safe_load(Path('wf.yaml').read_text())", "src = Path('a.py').read_text()")
+    assert all(_fires(s, 'read_file') for s in hit_read) and not any(_fires(s, 'read_file') for s in quiet_read)
+
+    big = 'x = 1\n' * 9
+    assert _fires(f'file_replace_lines(p, new_content={big!r})', 'big_replace')
+    assert _fires(f'cell_replace_lines(cid, new_content={big!r})', 'big_replace')
+    assert not _fires("file_replace_lines(p, new_content='x = 1')", 'big_replace')
+
+    assert _fires("cell_str_replace('ab12', 'a', 'b', fname=p)", 'cell_str_replace')
+    batch = ("cell_str_replace(['ab12','cd34'], 'a', 'b')", "cell_str_replace('all', 'a', 'b')", "cell_str_replace(cids, 'a', 'b')")
+    assert not any(_fires(s, 'cell_str_replace') for s in batch)
+
+    assert _fires('s = """a\\nb"""', 'rawstr')
+    assert not _fires('s = r"""a\\nb"""', 'rawstr') and not _fires('s = """plain"""', 'rawstr')
+    assert _fires('addr = lnhash(3, line)', 'hashcalc') and _fires('line_hash(s)', 'hashcalc')
+
+    hit_tp = ("file_exhash(p, (a, 'c', 'a longer replacement line here'))", 'file_exhash(p, (a, "a", "it\'s"))',
+        "cell_exhash(p, cid, (a, 'i', 'x = \\\\n'))", "exhash(t, [(a, 'c', 'a longer replacement line here')])")
+    quiet_tp = ("file_exhash(p, (a, 'c', 'metric'))", "file_exhash(p, (a, 's', 'longer than twenty chars ok'))",
+        "file_exhash(p, (a, 'c', body))", "file_exhash(p, (a, 'd'), (b, 'c', 'a longer replacement line here'))")
+    assert all(_fires(s, 'tuple_payload') for s in hit_tp) and not any(_fires(s, 'tuple_payload') for s in quiet_tp)
+
+    assert _fires(r"file_exhash(p, ('1|aa|', 's', 'x', r'a\nb'))", 's_newline')
+    assert not _fires(r"file_exhash(p, ('1|aa|', 's', 'x', 'a\nb'))", 's_newline')
+    assert not _fires(r"file_exhash(p, ('1|aa|', 's', r'x\n', 'y'))", 's_newline')
+    assert _fires(f"file_exhash(p, ('1|aa|', 's', 'x', {'y'*121!r}))", 's_long')
+    assert not _fires(f"file_exhash(p, ('1|aa|', 's', 'x', {'y'*120!r}))", 's_long')
+
+    assert _fires("'\\n'.join(lnhashview_file(p))", 'postproc')
+    assert _fires("rg('x', p).splitlines()[:5]", 'postproc')
+    assert not _fires('lnhashview_file(p)', 'postproc')
+    assert _fires("get_ipython().run_line_magic('nbrun', 'abc')", 'run_magic') and not _fires('%nbrun abc', 'run_magic')
+
+    shells = ('import subprocess', "os.system('ls')", "os.popen('ls')", 'import subprocess.x', 'from subprocess.x import y')
+    assert all(_fires(s, 'shell_escape') for s in shells)
+    assert not _fires('!5', 'shell_escape') and not _fires("io.popen('ls')", 'shell_escape')
+    assert _fires("sys.path.insert(0, 'x')", 'sys_path') and _fires("sys.path.append('x')", 'sys_path')
+
+
+def test_framing_paging_and_hooks():
+    assert _read_block(StringIO('x = 21\nx*2\n--demo\nnext\n'), '--demo') == ('x = 21\nx*2\n', None)
+    src, err = _read_block(StringIO('x = 21\n'), '--demo')
+    assert src == '' and 'missing block terminator' in err
+    assert _response('21*2', StringIO(), '--demo', lambda c: str(eval(c))) == ('42', True)
+    body, ok = _response('%%time', StringIO(), '--demo', eval)
+    assert not ok and 'a %% cell magic needs a multiline request' in body
+
+    imgs = [dict(type='image', mimeType='image/png', data='x'*n) for n in (3, 2, 1)]
+    assert [b['type'] for b in _cap_images(imgs, budget=4)] == ['image', 'text', 'image']
+
+    sample = ('café line\n' * 12).encode('utf-8')
+    chunks, off = [], 0
+    while off < len(sample):
+        ch, off = _page(sample, off, 70, lambda rem: f'\n[{rem} left]', full=True)
+        assert len(ch.encode('utf-8')) <= 70 and ch.startswith('𝍁') and ch.endswith('𝍁')
+        chunks.append(ch)
+    assert len(chunks) > 2 and chunks[0].endswith(' left]𝍁') and not chunks[-1].endswith(' left]𝍁')
+    assert ''.join(re.sub(r'\n\[\d+ left\]$', '', c[1:-1]) for c in chunks) == sample.decode('utf-8')
+
+    ev = dict(hook_event_name='PreToolUse', tool_name='mcp__clikernel__exec', tool_input=dict(code='6*7'))
+    assert agent_input(ev) is None and _hook_response(ev) is None
+    assert agent_input(ev | dict(agent_id='sub1')) == dict(code='6*7', agent='sub1')
+    assert _hook_response(ev | dict(agent_id='sub1'))['hookSpecificOutput']['updatedInput'] == dict(code='6*7', agent='sub1')
+    agy = dict(conversationId='conv1', toolCall=dict(name='call_mcp_tool',
+        args=dict(ServerName='aai-coding_clikernel', ToolName='exec', Arguments=dict(code='6*7'))))
+    assert _hook_response(agy) == dict(decision='allow', overwrite=dict(Arguments=dict(code='6*7', agent='conv1')))
+    assert _hook_response(agy | dict(cwd='/proj', workspacePaths=['/other'])) == dict(
+        decision='allow', overwrite=dict(Arguments=dict(code='6*7', agent='conv1', cwd='/proj')))
+    assert _hook_response(agy | dict(cwd='', workspacePaths=['/ws'])) == dict(
+        decision='allow', overwrite=dict(Arguments=dict(code='6*7', agent='conv1', cwd='/ws')))
+    other = dict(conversationId='conv1', cwd='/proj', toolCall=dict(name='call_mcp_tool',
+        args=dict(ServerName='other_mcp', ToolName='ping', Arguments={})))
+    assert _hook_response(other) == dict(decision='ask')
+
+
+def test_config_and_gateway():
+    async def _run():
+        with tempfile.TemporaryDirectory() as td:
+            cfgd = Path(td)
+            (cfgd/'session').write_text('T\n')
+            (cfgd/'gateways.toml').write_text(f'[gateways.solveit]\nurl = "https://s.example.com/rusty"\ntoken_file = "{cfgd/"session"}"\nverify = false\n[gateways.bad]\nurl = "https://x"\ntoken = "a"\ntoken_env = "B"\n')
+            (cfgd/'startup.py').write_text('base = 42\nprint("ready, file", __file__.rsplit("/", 1)[-1])\n')
+
+            assert resolve() == (DEFAULT_URL, os.environ.get('CLIKERNEL_TOKEN'), True)
+            assert resolve('http://h:1/p') == ('http://h:1/p', os.environ.get('CLIKERNEL_TOKEN'), True)
+            assert resolve('solveit', cfgd) == ('https://s.example.com/rusty', 'T', False)
+            with pytest.raises(ValueError, match='gateways.toml'): resolve('nope', cfgd)
+            with pytest.raises(ValueError, match='choose one of'): resolve('bad', cfgd)
+
+            d = session_defaults(cfgd)
+            assert 'ready, file' in d['startup'] and 'cwd' in d and 'env' in d
+            with modified_env(CLAUDE_CODE_SESSION_ID='s1'): remote = session_defaults(cfgd, local=False)
+            assert remote['env'] == {'CLAUDE_CODE_SESSION_ID': 's1'} and 'cwd' not in remote
+
+            g = start_gateway()
+            gw2 = None
+            try:
+                with modified_env(CLIK_DEMO='via-defaults'):
+                    gw = await Gateway(g.url).initialize(session_defaults(cfgd))
+                    assert 'protocolVersion' in gw.info and gw.info.get('jupygate')
+                    banner = await gw.text('create', kernel='py')
+                    kid = re.search(r'created kernel (\w+)', banner).group(1)
+                    assert 'ready, file startup.py' in banner
+                    out = await gw.text('exec', code='base\nfor i in range(3): i*10\nbase+1')
+                    assert re.findall(r'\d+', out) == ['42', '43']
+                    assert await gw.text('exec', code="import os; os.environ['CLIK_DEMO']") == 'via-defaults'
+                    assert await gw.text('exec', code='%%bash\necho hi') == 'hi\n'
+                    doc_out = await gw.text('exec', code='from pyskills.core import doc\ndoc(doc)')
+                    assert doc_out.startswith('𝍁') and doc_out.endswith('𝍁')
+                    assert not (await gw.text('exec', code="print('plain')")).startswith('𝍁')
+
+                    ephem = re.search(r'kernel (\w+)', await gw.text('create', kernel='py')).group(1)
+                    kept = re.search(r'kernel (\w+)', await gw.text('create', kernel='py', autoclose=False)).group(1)
+                    gw2 = await Gateway(g.url).initialize(session_defaults(cfgd))
+                    assert kid[:8] in await gw2.text('use_kernel', kernel=kid[:8])
+                    assert await gw2.text('exec', code='base') == '42'
+                    await gw.aclose()
+                    listing = await gw2.text('list_kernels')
+                    assert kid not in listing and ephem not in listing and kept in listing
+
+                    assert 'created kernel' in await gw2.text('create', kernel='py')
+                    await gw2.text('exec', code='y = 5')
+                    res = await gw2.text('restart')
+                    assert res.startswith('restarted kernel ') and 'ready' in res
+                    assert await gw2.text('exec', code='base') == '42' and 'NameError' in await gw2.text('exec', code='y')
+
+                    gwq = await Gateway(g.url).initialize(session_defaults(cfgd, quiet=True))
+                    try:
+                        qb = await gwq.text('create', kernel='py')
+                        assert 'created kernel' in qb and 'ready' not in qb and await gwq.text('exec', code='base') == '42'
+                    finally: await gwq.aclose()
+
+                    with modified_env(CLIKERNEL_HOST=g.url):
+                        gf, child = await default_gateway(cfgd)
+                        try:
+                            assert child is None and gf.url == g.url
+                            await gf.text('create', kernel='py')
+                            assert await gf.text('exec', code="import os; os.environ.get('CLIK_DEMO', 'absent')") == 'absent'
+                        finally: await gf.aclose()
+                    with modified_env(CLIKERNEL_HOST='http://127.0.0.1:1'):
+                        with pytest.raises(httpx.ConnectError): await default_gateway(cfgd)
+                    with modified_env('CLIKERNEL_HOST'):
+                        go, child = await default_gateway(cfgd, url='http://127.0.0.1:1')
+                        try:
+                            assert child is not None and go.url == child.url
+                            assert 'ready' in await go.text('create', kernel='py')
+                            assert await go.text('exec', code="import os; os.environ['CLIK_DEMO']") == 'via-defaults'
+                        finally:
+                            await go.aclose()
+                            if child: child.stop()
+            finally:
+                if gw2: await gw2.aclose()
+                g.stop()
+    asyncio.run(_run())
+
+
+def test_router_and_stream_cli():
+    async def _run():
+        with tempfile.TemporaryDirectory() as td:
+            cfgd = Path(td)
+            (cfgd/'startup.py').write_text('base = 42; print("ready")\n')
+            g, g2 = start_gateway(), start_gateway()
+            (cfgd/'gateways.toml').write_text(f'[gateways.alt]\nurl = "{g2.url}"\n')
+            router = Router(cfgd, url=g.url)
+            ids = count(2)
+            async def call(name, **args): return (await router.dispatch(jtool(name, next(ids), **args)))['result']
+            async def text(name, **args):
+                r = await call(name, **args)
+                assert not r.get('isError'), _txt(r)
+                return _txt(r)
+            try:
+                byname = {t['name']: t for t in await router.tools()}
+                assert all('host' in byname[n]['inputSchema']['properties'] for n in HOSTED)
+                assert 'host' not in byname['exec']['inputSchema']['properties']
+                assert 'enum' not in byname['create']['inputSchema']['properties']['kernel']
+
+                init = await router.dispatch(jreq('initialize', 1, protocolVersion='2025-11-25', capabilities={}, clientInfo=dict(name='t', version='0')))
+                assert init['result']['serverInfo']['name'] == 'clikernel' and init['result']['protocolVersion'] == '2025-11-25'
+
+                assert 'ready' in await text('create', kernel='py')
+                assert await text('exec', code='base') == '42'
+
+                assert 'ready' in await text('create', kernel='py', host='alt')
+                await text('exec', code='marker = 7')
+                assert await text('exec', code='marker') == '7'
+                cwd_dir = (cfgd/'proj').resolve()
+                cwd_dir.mkdir()
+                await text('create', kernel='py', host='', agent='cwd-test', cwd=str(cwd_dir))
+                assert await text('exec', code='import os; os.getcwd()', agent='cwd-test') == str(cwd_dir)
+                await text('create', kernel='py', host='alt', agent='cwd-test', cwd='/nonexistent/local/path')
+                assert await text('exec', code='import os; os.getcwd()', agent='cwd-test') != '/nonexistent/local/path'
+
+                kid = re.search(r'^(\S+) .*<- current$', await text('list_kernels', host=''), re.M).group(1)
+                assert (await call('use_kernel', kernel='nonexistent', host='')).get('isError')
+                assert await text('exec', code='marker') == '7'
+                await text('use_kernel', kernel=kid, host='')
+                assert 'NameError' in await text('exec', code='marker') and await text('exec', code='base') == '42'
+
+                img_r = await call('exec', code='from PIL import Image\nImage.new("RGB", (60, 40), "red")')
+                assert [b['type'] for b in img_r['content']] == ['text', 'image'] and img_r['content'][1]['mimeType'] == 'image/jpeg'
+
+                strcell = 's = """a\\nb"""\nlen(s)'
+                noted = await text('exec', code=strcell)
+                assert noted.startswith('<note>') and noted.endswith('3')
+                assert (await call('exec', code='import subprocess'))['isError']
+                assert await text('exec', code="'subprocess' in dir()") == 'False'
+                router.quiet = True
+                assert await text('exec', code=strcell) == '3'
+                assert (await call('exec', code='import subprocess'))['isError']
+                router.quiet = False
+
+                router.maxout = 350
+                expected = ''.join(f'row {i:02d} café\n' for i in range(40))
+                first_ch = await text('exec', code="print(''.join(f'row {i:02d} café\\n' for i in range(40)), end='')")
+                assert len(first_ch.encode('utf-8')) <= 350
+                m = re.search(r'full output: (\S+); %cont or %cont (\d+)', first_ch)
+                saved, oid1 = Path(m.group(1)), m.group(2)
+                assert saved.read_text() == expected
+                doc_ch = await text('exec', code='from pyskills.core import doc; doc(doc)')
+                assert len(doc_ch.encode('utf-8')) <= 350 and doc_ch.startswith('𝍁') and doc_ch.endswith(']𝍁')
+                other = await call('exec', code='%cont', agent='sub-other')
+                assert other.get('isError') and 'No pending output' in _txt(other)
+                parts, p = [re.sub(r'\n\[truncated: .*\]$', '', first_ch)], await text('exec', code=f'%cont {oid1}')
+                while re.search(r'\n\[[\d,]+ of [\d,]+ bytes left;', p):
+                    assert len(p.encode('utf-8')) <= 350
+                    parts.append(re.sub(r'\n\[[\d,]+ of [\d,]+ bytes left;.*\]$', '', p))
+                    p = await text('exec', code='%cont')
+                assert ''.join(parts + [p]) == expected
+                assert 'UsageError' in _txt(await call('exec', code='%%cont\npass'))
+                tmpdir, router.maxout = Path(router._tmpdir.name), MAXOUT
+
+                await text('exec', code='x = 1')
+                r1, r2 = await asyncio.gather(text('exec', code='x = 2; base + x', agent='sub1'),
+                    text('exec', code='import os; print(os.environ["JUPYGATE_AGENT"], end="")', agent='sub1'))
+                assert sum('New kernel for this subagent' in r and 'created kernel ' in r for r in (r1, r2)) == 1
+                assert r1.endswith('44') and r2.endswith('sub1') and await text('exec', code='x') == '1'
+                assert (await text('restart', agent='sub1')).startswith('restarted kernel ')
+                assert await text('exec', code='import os; print(os.environ["JUPYGATE_AGENT"], end="")', agent='sub1') == 'sub1'
+                await text('delete_kernel', agent='sub1')
+                recreated = await text('exec', code='from pyskills.core import doc; doc(doc)', agent='sub1')
+                assert recreated.startswith('𝍁New kernel for this subagent') and recreated.endswith('𝍁')
+
+                idle_r = Router(cfgd, url=g.url, agent_idle=0.15)
+                try:
+                    await idle_r.dispatch(jtool('create', 1, kernel='py'))
+                    out = _txt((await idle_r.dispatch(jtool('exec', 2, code='1 + 1', agent='ephem')))['result'])
+                    ekid = re.search(r'created kernel (\w+)', out).group(1)
+                    for _ in range(30):
+                        if ('', 'ephem') not in idle_r.sessions: break
+                        await asyncio.sleep(0.05)
+                    assert ('', 'ephem') not in idle_r.sessions and ekid not in [k['id'] for k in httpx.get(f'{g.url}/api/kernels').json()]
+                finally: await idle_r.aclose()
+
+                await router.aclose()
+                assert router.child is None and not tmpdir.exists()
+                assert httpx.get(f'{g.url}/api/kernels').json() == [] and httpx.get(f'{g2.url}/api/kernels').json() == []
+
+                cmd = shutil.which('clikernel')
+                assert cmd
+                env = os.environ | {'CLIKERNEL_HOST': g.url, 'XDG_CONFIG_HOME': str(cfgd)}
+                async def read_until(stream, delim):
+                    lines = []
+                    while (line := (await asyncio.wait_for(stream.readline(), 30)).decode().rstrip('\n')) != delim: lines.append(line)
+                    return lines
+                async def ask(proc, delim, code):
+                    proc.stdin.write((code + '\n').encode())
+                    await proc.stdin.drain()
+                    assert (await proc.stdout.readline()).decode().rstrip('\n') == '.'
+                    return '\n'.join(await read_until(proc.stdout, delim))
+                async def open_cli(*args):
+                    p = await asyncio.create_subprocess_exec(cmd, *args, env=env,
+                        stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE)
+                    b = await read_until(p.stdout, _MARKER)
+                    return p, (await p.stdout.readline()).decode().rstrip('\n'), b
+                proc, delim, banner = await open_cli()
+                assert any('created kernel' in line for line in banner)
+                assert await ask(proc, delim, 'x = 21') == '' and await ask(proc, delim, 'x*2') == '42'
+                assert 'CPU times' in await ask(proc, delim, f'--\n%%time\ny = x + 1\n{delim}')
+                assert await ask(proc, delim, 'y') == '22'
+                await ask(proc, delim, 'exit')
+                await proc.wait()
+                assert httpx2.get(f'{g.url}/api/kernels').json() == []
+
+                ext = httpx2.post(f'{g.url}/api/kernels').json()['id']
+                try:
+                    p2, d2, _ = await open_cli('--kernel', ext[:8])
+                    assert await ask(p2, d2, 'z = 99') == ''
+                    await ask(p2, d2, 'exit')
+                    await p2.wait()
+                    assert [k['id'] for k in httpx2.get(f'{g.url}/api/kernels').json()] == [ext]
+                finally: httpx2.delete(f'{g.url}/api/kernels/{ext}')
+            finally:
+                await router.aclose()
+                g.stop()
+                g2.stop()
+    asyncio.run(_run())

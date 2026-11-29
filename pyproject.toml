@@ -28,6 +28,7 @@ dependencies = [
 [project.optional-dependencies]
 dev = [
   "fastship",
+  "pytest",
 ]
 
 
@@ -46,9 +47,6 @@ solveit-login = "clikernel.login:main"
 
 [project.entry-points.nbdev]
 clikernel = "clikernel._modidx:d"
-
-[tool.nbdev]
-to_meta = ["export"]
 
 [tool.setuptools.dynamic]
 version = { attr = "clikernel.__version__" }

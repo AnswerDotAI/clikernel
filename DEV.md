@@ -56,7 +56,7 @@ When jupygate wraps a `full=True` output (such as `doc()`) in `𝍁…𝍁`, `Ro
 
 ## Testing
 
-Notebooks are the tests (`nbdev-test`); demos spawn a jupygate on its own port via `jupyasyncclient.start_gateway`. `jupygate`, `jupyasyncclient`, and `mcpmini` are runtime dependencies — the router spawns `jupygate` via `jupyasyncclient.start_gateway`.
+Tests live in `tests/` and runnable module docstrings (`pytest -q` / `ship-test`); live tests spawn a jupygate on its own port via `jupyasyncclient.start_gateway`. `jupygate`, `jupyasyncclient`, and `mcpmini` are runtime dependencies — the router spawns `jupygate` via `jupyasyncclient.start_gateway`.
 
 ## Next steps (deliberately not built)
 
