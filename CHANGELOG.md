@@ -2,6 +2,14 @@
 
 <!-- do not remove -->
 
+## 0.2.22
+
+### New Features
+
+- Replace ipython with execnb.minipy in rules and migrate docs to fastship ([#70](https://github.com/AnswerDotAI/clikernel/pull/70)), thanks to [@jph00](https://github.com/jph00)
+- Cache main kernel name per gateway in MCP Router ([#69](https://github.com/AnswerDotAI/clikernel/pull/69)), thanks to [@jph00](https://github.com/jph00)
+
+
 ## 0.2.21
 
 ### New Features
