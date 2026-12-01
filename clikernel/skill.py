@@ -10,9 +10,9 @@ r"""Use `clikernel` MCP as the default persistent Python workspace for file/note
 ### Python
 
 - magics work, `%%bash` too; `%cd` (expands `~`), not `os.chdir`
-- top-level expressions display, not those in blocks (clikernel default; startup can override)
-- outputs reach conversation up to `--maxout`: `len(v)` first
-- imports: once; `NameError` for your name: kernel restarted or attached: redo setup
+- display: every top-level expression displays bare (blocks don't; `clikernel` default, startup can override), not `print()` or separator headers
+- state: imports, helpers, root/path vars persist across calls; paths: relative to cwd, `~`, or saved vars (no repeated full paths); `NameError` for your name: restarted or attached: redo setup
+- outputs up to `--maxout`: `len(v)` first
 - after `nbdev-export` or module edit: `importlib.reload`, re-import held names (`from x import y` keeps old object); `@patch` refreshes; restart only if a held instance's class changed
 - loaded behavior: call it, never `inspect.getsource`    /reads disk
 - before env changes, monkeypatching, extra setup: try the plain import or call

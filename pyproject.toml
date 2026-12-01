@@ -22,7 +22,7 @@ dependencies = [
   "jupygate>=0.1.0",
   "ipymini>=0.1.28",
   "httpx",
-  "ipython",
+  "execnb>=0.3.5",
 ]
 
 [project.optional-dependencies]
@@ -45,7 +45,7 @@ clikernel-mcp = "clikernel.mcp:main"
 clikernel-hook = "clikernel.mcp:hook"
 solveit-login = "clikernel.login:main"
 
-[project.entry-points.nbdev]
+[project.entry-points.fastship]
 clikernel = "clikernel._modidx:d"
 
 [tool.setuptools.dynamic]

@@ -13,7 +13,7 @@ assert scan('def broken(') == []
 
 import ast, re, tokenize
 from io import StringIO
-from IPython.core.inputtransformer2 import TransformerManager
+from execnb.minipy.inputtransformer2 import TransformerManager
 from fastcore.basics import store_attr
 
 __all__ = ['Rule', 'scan', 'RULES']
