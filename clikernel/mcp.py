@@ -20,7 +20,7 @@ from .rules import scan
 
 __all__ = ['Router', 'main', 'hook', 'agent_input', 'HOST_PARAM', 'HOSTED', 'MAXOUT', 'AGENT_IDLE', 'AGENT_KERNEL']
 
-HOST_PARAM = {'type': 'string', 'description': 'Gateway to target: a gateways.toml name, or empty for the default local gateway'}
+HOST_PARAM = {'type': 'string', 'description': 'Gateway to target: a gateways.toml name; omit or empty for the default local gateway'}
 HOSTED = ('list_kernels', 'use_kernel', 'create')
 MAXOUT = 40_000
 AGENT_IDLE = 1800
@@ -240,9 +240,8 @@ class Router:
         fired = scan(args.get('code', '')) if tool == 'exec' else []
         if blocks := [r.note for r in fired if r.block]:
             return jresp(id, dict(isError=True, content=[dict(type='text', text=' '.join(blocks) + ' (If the block seems wrong here, tell your user.)')]))
-        has_host = 'host' in args
         host = args.pop('host', '') or ''
-        h = host if has_host else self.cur.setdefault(agent, self.cur.get(None, ''))
+        h = host if tool in HOSTED else self.cur.setdefault(agent, self.cur.get(None, ''))
         if h or os.environ.get('CLIKERNEL_HOST'): args.pop('cwd', None)
         cwd = args.pop('cwd', None) if tool == 'exec' else None
         gen = self._agent_gen.get((h, agent), 0) if agent is not None else 0
@@ -258,7 +257,7 @@ class Router:
         finally: self.inflight.pop(id, None)
         if res and 'result' in res:
             if not res['result'].get('isError'):
-                if has_host and tool in ('use_kernel', 'create'): self.cur[agent] = host
+                if tool in ('use_kernel', 'create'): self.cur[agent] = h
                 if agent is None and tool in ('create', 'use_kernel', 'delete_kernel'):
                     if tool == 'create' and (k := args.get('kernel')): self._main_kernel[h] = k
                     else: self._main_kernel.pop(h, None)

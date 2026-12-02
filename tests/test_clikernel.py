@@ -212,15 +212,18 @@ def test_router_and_stream_cli():
                 assert await text('exec', code='marker') == '7'
                 cwd_dir = (cfgd/'proj').resolve()
                 cwd_dir.mkdir()
-                await text('create', kernel='py', host='', agent='cwd-test', cwd=str(cwd_dir))
+                await text('create', kernel='py', agent='cwd-test', cwd=str(cwd_dir))
                 assert await text('exec', code='import os; os.getcwd()', agent='cwd-test') == str(cwd_dir)
                 await text('create', kernel='py', host='alt', agent='cwd-test', cwd='/nonexistent/local/path')
                 assert await text('exec', code='import os; os.getcwd()', agent='cwd-test') != '/nonexistent/local/path'
+                await text('delete_kernel', agent='cwd-test')
+                await text('create', kernel='py', agent='cwd-test', cwd=str(cwd_dir))
+                assert await text('exec', code='import os; os.getcwd()', agent='cwd-test') == str(cwd_dir)
 
-                kid = re.search(r'^(\S+) .*<- current$', await text('list_kernels', host=''), re.M).group(1)
-                assert (await call('use_kernel', kernel='nonexistent', host='')).get('isError')
+                kid = re.search(r'^(\S+) .*<- current$', await text('list_kernels'), re.M).group(1)
+                assert (await call('use_kernel', kernel='nonexistent')).get('isError')
                 assert await text('exec', code='marker') == '7'
-                await text('use_kernel', kernel=kid, host='')
+                await text('use_kernel', kernel=kid)
                 assert 'NameError' in await text('exec', code='marker') and await text('exec', code='base') == '42'
 
                 img_r = await call('exec', code='from PIL import Image\nImage.new("RGB", (60, 40), "red")')
