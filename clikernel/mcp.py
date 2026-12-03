@@ -1,6 +1,6 @@
 """Route stdio MCP requests to `jupygate` gateways with per-agent isolation, cell rules, and output paging.
 
-`clikernel-mcp` (`main`) serves one `Router` over stdio. The router reads tool schemas from the local gateway, adds `host` to `list_kernels`, `use_kernel`, and `create`, and maintains an isolated gateway session per `(host, agent)` pair (closing idle subagent sessions after `agent_idle` seconds).
+`clikernel-mcp` (`main`) serves one `Router` over stdio. The router reads tool schemas from the local gateway, adds `host` to `list_kernels`, `use_kernel`, and `create`, adds a local `docs` tool serving `clikernel.skill` and `~/.config/clikernel/extra-docs/`, and maintains an isolated gateway session per `(host, agent)` pair (closing idle subagent sessions after `agent_idle` seconds).
 
 Before forwarding `exec`, the router intercepts `%cont` / `%cont <id>` to page through replies truncated past `maxout` UTF-8 bytes, and checks all other cells against `clikernel.rules` (attaching advisory notes or blocking forbidden cells). Images past 5 MiB total base64 in one reply are replaced by text notices. On EOF, `SIGTERM`, or exit, `Router.aclose` closes every session, removes temporary overflow files, and stops any owned child gateway.
 """
@@ -15,13 +15,15 @@ from fastcore.basics import first
 from fastcore.script import call_parse, store_true
 from mcpmini.core import jerr, jresp, serve_stdio
 from . import __version__
-from .core import DEFAULT_URL, Gateway, default_gateway, resolve, session_defaults
+from .core import DEFAULT_URL, Gateway, default_gateway, read_docs, resolve, session_defaults
 from .rules import scan
 
 __all__ = ['Router', 'main', 'hook', 'agent_input', 'HOST_PARAM', 'HOSTED', 'MAXOUT', 'AGENT_IDLE', 'AGENT_KERNEL']
 
 HOST_PARAM = {'type': 'string', 'description': 'Gateway to target: a gateways.toml name; omit or empty for the default local gateway'}
 HOSTED = ('list_kernels', 'use_kernel', 'create')
+_DOCS_TOOL = dict(name='docs', description='Return clikernel usage docs and all configured extra docs (call if not in full in context).', inputSchema=dict(type='object', properties={}))
+_DOCS_HINT = 'Run `docs()` if clikernel and extra docs are not in full in context.'
 MAXOUT = 40_000
 AGENT_IDLE = 1800
 AGENT_KERNEL = "New kernel for this subagent: names from any other kernel, the parent's included, aren't defined here."
@@ -138,13 +140,14 @@ class Router:
                     with suppress(Exception): await s.aclose()
 
     async def tools(self) -> list[dict]:
-        "Return local gateway tools with `host` added to `HOSTED` tools and `create.kernel` enum unconstrained."
+        "Return local gateway tools with `host` added to `HOSTED` tools, `create.kernel` enum unconstrained, and the local `docs` tool."
         ts = await (await self.session()).tools()
         for t in ts:
             props = t['inputSchema'].setdefault('properties', {})
             if t['name'] in HOSTED: props['host'] = dict(HOST_PARAM)
             if t['name'] == 'create' and 'kernel' in props: props['kernel'].pop('enum', None)
-        return ts
+        return [*ts, _DOCS_TOOL]
+
 
     def _cap_text(self, content, agent, note=''):
         note_blk = [dict(type='text', text=note)] if note else []
@@ -230,12 +233,16 @@ class Router:
             r = await s.call('create', **kw)
             if r.get('isError'): return r
             self._agent_gen[key] = gen + 1
-            return [dict(type='text', text=AGENT_KERNEL), *r['content']]
+            content = [dict(type='text', text=AGENT_KERNEL), *r['content']]
+            return _stack(content + [dict(type='text', text=_DOCS_HINT)]) if not self.quiet else content
 
     async def _dispatch_call(self, id, msg):
         args = msg['params'].setdefault('arguments', {})
         agent = args.pop('agent', None) or None
         tool = msg['params']['name']
+        if tool == 'docs':
+            args.pop('cwd', None)
+            return jresp(id, dict(content=self._cap_text([dict(type='text', text=f'𝍁{read_docs(self.cfgdir)}𝍁')], agent)))
         if tool == 'exec' and (m := _CONT_RE.match(args.get('code', '').strip())): return jresp(id, self._cont(agent, m.group(1)))
         fired = scan(args.get('code', '')) if tool == 'exec' else []
         if blocks := [r.note for r in fired if r.block]:
@@ -262,6 +269,8 @@ class Router:
                     if tool == 'create' and (k := args.get('kernel')): self._main_kernel[h] = k
                     else: self._main_kernel.pop(h, None)
             content = _cap_images(res['result']['content'])
+            if tool == 'create' and not res['result'].get('isError') and not self.quiet:
+                content = _stack(content + [dict(type='text', text=_DOCS_HINT)])
             note = ''.join(f'<note>\n{r.note}\n</note>\n' for r in fired) if fired and not self.quiet else ''
             res['result']['content'] = self._cap_text(content, agent, note=note)
         return res

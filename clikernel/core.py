@@ -2,7 +2,7 @@
 
 [Jupygate](https://github.com/AnswerDotAI/jupygate) hosts kernels and serves MCP requests at `POST /mcp`. `clikernel` runs alongside it for the duration of a conversation, routing stdio MCP or stream-protocol requests to local or named remote gateways.
 
-`gateways.toml` under `$XDG_CONFIG_HOME/clikernel/` (`~/.config/clikernel/`) maps host names to gateway URLs and auth credentials (`token`, `token_env`, or `token_file`). `session_defaults` packages Python display defaults plus optional `startup.py` as source so startup runs remotely without sharing files; local sessions also forward `cwd` and `os.environ`.
+`gateways.toml`, `extra-docs/`, and optional `startup.py` under `$XDG_CONFIG_HOME/clikernel/` (`~/.config/clikernel/`) configure remote gateways, extra router-served docs, and additional kernel startup. `session_defaults` packages built-in Python startup defaults plus optional `startup.py` as source so startup runs remotely without sharing files; local sessions also forward `cwd` and `os.environ`.
 
 `Gateway` owns one MCP session on one gateway. `default_gateway` connects to `CLIKERNEL_HOST` (remote-safe defaults), else tries the local `DEFAULT_URL`, else spawns a disposable child gateway (which the caller must stop). Ending a session stops its `autoclose` kernels while leaving attached or `autoclose=False` kernels running.
 
@@ -12,15 +12,16 @@
 # - title: Gateway sessions and configuration
 
 from contextlib import suppress
+from importlib.resources import files
 from pathlib import Path
-import httpx, inspect, os
+import ast, httpx, os
 
 from fastcore.xdg import xdg_config_home
 from jupyasyncclient import start_gateway
 from mcpmini.core import HTTPTransport, jreq
-from . import __version__
+from . import __version__, skill
 
-__all__ = ['Gateway', 'default_gateway', 'resolve', 'gateways', 'cfg_dir', 'startup_src', 'session_defaults', 'DEFAULT_URL']
+__all__ = ['Gateway', 'default_gateway', 'resolve', 'gateways', 'cfg_dir', 'read_docs', 'boot_calls', 'startup_src', 'session_defaults', 'DEFAULT_URL']
 
 DEFAULT_URL = 'http://127.0.0.1:8787'
 
@@ -154,27 +155,34 @@ def resolve(
 def _with_file(src, path): return f"__file__ = {str(path)!r}\ntry: exec(compile({src!r}, __file__, 'exec'))\nfinally: del __file__"
 
 
-def _python_display(shell):
-    import ast
-    import ipymini.term.display  # chkstyle: ignore
-    run = shell.run_ast_nodes
-    async def run_ast_nodes(nodelist, cell_name, interactivity='last_expr', **kwargs):
-        if interactivity != 'all': return await run(nodelist, cell_name, interactivity, **kwargs)
-        for n in nodelist:
-            if await run([n], cell_name, 'last' if isinstance(n, ast.Expr) else 'none', **kwargs): return True
-        return False
-    shell.run_ast_nodes = run_ast_nodes
-    shell.ast_node_interactivity = 'all'
+_DOC_EXTS = {'.md', '.txt', '.py'}
 
-_PYTHON_DISPLAY_SRC = inspect.getsource(_python_display)
+def read_docs(
+    cfgdir:str|Path=None, # Config directory for `extra-docs/` lookup (default `cfg_dir()`)
+) -> str:                 # Combined `clikernel` and `extra-docs/` text with `# <name>` headers
+    "Read the built-in `clikernel` usage doc followed by every configured file in `extra-docs/`."
+    sections = [f"# clikernel\n\n{(skill.__doc__ or '').strip()}"]
+    ed = (Path(cfgdir) if cfgdir else cfg_dir())/'extra-docs'
+    if ed.is_dir():
+        for p in sorted(ed.iterdir()):
+            if not (p.is_file() and p.suffix in _DOC_EXTS): continue
+            txt = p.read_text()
+            body = (ast.get_docstring(ast.parse(txt)) or '').strip() if p.suffix == '.py' else txt.strip()
+            if body: sections.append(f'# {p.name}\n\n{body}')
+    return '\n\n'.join(sections)
+
+
+def boot_calls() -> tuple[str, ...]: # Parallel MCP `docs()` and kernel `doc(...)` bootstrap calls
+    "Return the standard `docs()` and kernel `doc(...)` bootstrap calls."
+    return ('docs()', 'doc(pysk)', 'doc(edsk)', 'doc(dsk)', 'doc(exh)', 'doc(rgsk)', 'list_pyskills()')
 
 
 def startup_src(
     cfgdir:str|Path=None, # Config directory checked for optional `startup.py` (default `cfg_dir()`)
 ) -> str:                 # Combined Python startup source sent to `jupygate`
-    "Build Python display defaults followed by user `startup.py` source if present."
+    "Build standard Python startup defaults followed by optional user `startup.py` source."
     d = Path(cfgdir) if cfgdir else cfg_dir()
-    parts = [_PYTHON_DISPLAY_SRC + '_python_display(get_ipython())\ndel _python_display']
+    parts = [files('clikernel').joinpath('startup.py').read_text()]
     if (p := d/'startup.py').exists(): parts.append(_with_file(p.read_text(), p))
     return '\n'.join(parts)
 
@@ -184,8 +192,8 @@ def session_defaults(
     quiet:bool=False,     # Suppress startup output in gateway replies
     local:bool=True,      # Include local `cwd` and `os.environ` (set `False` for remote gateways)
 ) -> dict:                # `jupygate` initialization defaults dict
-    "Build `jupygate` session defaults: `startup`, `quiet`, plus `cwd`/`env` when `local=True` or `CLAUDE_CODE_SESSION_ID` when remote."
+    "Build `jupygate` session defaults: `startup`, `quiet`, plus `cwd`/`env` when `local=True` or harness session ids when remote."
     d = dict(startup=startup_src(cfgdir), quiet=quiet)
     if local: d.update(cwd=os.getcwd(), env=dict(os.environ))
-    elif sid := os.environ.get('CLAUDE_CODE_SESSION_ID'): d['env'] = dict(CLAUDE_CODE_SESSION_ID=sid)
+    elif env := {k: v for k in ('CLAUDE_CODE_SESSION_ID', 'CODEX_THREAD_ID') if (v := os.environ.get(k))}: d['env'] = env
     return d

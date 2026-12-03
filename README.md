@@ -43,9 +43,10 @@ The router caps text replies to `--maxout` UTF-8 bytes (default 40,000; pass `0`
 
 ## Configuration
 
-Two optional files in `$XDG_CONFIG_HOME/clikernel/` configure the router, usually under `~/.config/clikernel/`, or under the directory `clikernel-mcp --cfgdir` names:
+Optional files under `$XDG_CONFIG_HOME/clikernel/` configure the router, usually under `~/.config/clikernel/`, or under the directory `clikernel-mcp --cfgdir` names:
 
-- `startup.py` runs in each Python kernel clikernel creates, with `__file__` set to its path. Its output appears in the reply announcing the kernel unless `--quiet` is set.
+- `extra-docs/` holds `.md`, `.txt`, or `.py` (module docstring) files returned alongside the built-in `clikernel` guide by the local `docs()` MCP tool, wrapped in `𝍁...𝍁`.
+- `startup.py` runs in each Python kernel clikernel creates after the built-in standard toolkit startup, with `__file__` set to its path. Output appears in the reply announcing the kernel unless `--quiet` is set.
 - `gateways.toml` names remote gateways and configures authentication without putting tokens in tool arguments:
 
 ``` toml

@@ -9,7 +9,7 @@ from jupyasyncclient import start_gateway
 from mcpmini.core import jreq, jtool
 
 from clikernel.cli import _MARKER, _read_block, _response
-from clikernel.core import DEFAULT_URL, Gateway, default_gateway, resolve, session_defaults
+from clikernel.core import DEFAULT_URL, Gateway, boot_calls, default_gateway, read_docs, resolve, session_defaults
 from clikernel.mcp import HOSTED, MAXOUT, Router, _cap_images, _hook_response, _page, agent_input
 from clikernel.rules import RULES, scan
 
@@ -108,6 +108,13 @@ def test_config_and_gateway():
             (cfgd/'gateways.toml').write_text(f'[gateways.solveit]\nurl = "https://s.example.com/rusty"\ntoken_file = "{cfgd/"session"}"\nverify = false\n[gateways.bad]\nurl = "https://x"\ntoken = "a"\ntoken_env = "B"\n')
             (cfgd/'startup.py').write_text('base = 42\nprint("ready, file", __file__.rsplit("/", 1)[-1])\n')
 
+            (cfgd/'extra-docs').mkdir()
+            (cfgd/'extra-docs'/'note.md').write_text('hello\n')
+            (cfgd/'extra-docs'/'guide.py').write_text('"""Guide body."""\nx = 1\n')
+            docs_txt = read_docs(cfgd)
+            assert docs_txt.startswith('# clikernel\n\n') and '# guide.py\n\nGuide body.' in docs_txt and '# note.md\n\nhello' in docs_txt
+            assert boot_calls()[:2] == ('docs()', 'doc(pysk)')
+
             assert resolve() == (DEFAULT_URL, os.environ.get('CLIKERNEL_TOKEN'), True)
             assert resolve('http://h:1/p') == ('http://h:1/p', os.environ.get('CLIKERNEL_TOKEN'), True)
             assert resolve('solveit', cfgd) == ('https://s.example.com/rusty', 'T', False)
@@ -116,8 +123,8 @@ def test_config_and_gateway():
 
             d = session_defaults(cfgd)
             assert 'ready, file' in d['startup'] and 'cwd' in d and 'env' in d
-            with modified_env(CLAUDE_CODE_SESSION_ID='s1'): remote = session_defaults(cfgd, local=False)
-            assert remote['env'] == {'CLAUDE_CODE_SESSION_ID': 's1'} and 'cwd' not in remote
+            with modified_env(CLAUDE_CODE_SESSION_ID='s1', CODEX_THREAD_ID='t1'): remote = session_defaults(cfgd, local=False)
+            assert remote['env'] == {'CLAUDE_CODE_SESSION_ID': 's1', 'CODEX_THREAD_ID': 't1'} and 'cwd' not in remote
 
             g = start_gateway()
             gw2 = None
@@ -127,7 +134,8 @@ def test_config_and_gateway():
                     assert 'protocolVersion' in gw.info and gw.info.get('jupygate')
                     banner = await gw.text('create', kernel='py')
                     kid = re.search(r'created kernel (\w+)', banner).group(1)
-                    assert 'ready, file startup.py' in banner
+                    assert 'ready, file startup.py' in banner and 'doc(pysk)' in banner
+                    assert await gw.text('exec', code="import os; bool(os.environ.get('EDIT_JOURNAL'))") == 'True'
                     out = await gw.text('exec', code='base\nfor i in range(3): i*10\nbase+1')
                     assert re.findall(r'\d+', out) == ['42', '43']
                     assert await gw.text('exec', code="import os; os.environ['CLIK_DEMO']") == 'via-defaults'
@@ -186,6 +194,8 @@ def test_router_and_stream_cli():
         with tempfile.TemporaryDirectory() as td:
             cfgd = Path(td)
             (cfgd/'startup.py').write_text('base = 42; print("ready")\n')
+            (cfgd/'extra-docs').mkdir()
+            (cfgd/'extra-docs'/'guide.py').write_text('"""Extra guide."""\nx = 1\n')
             g, g2 = start_gateway(), start_gateway()
             (cfgd/'gateways.toml').write_text(f'[gateways.alt]\nurl = "{g2.url}"\n')
             router = Router(cfgd, url=g.url)
@@ -200,11 +210,15 @@ def test_router_and_stream_cli():
                 assert all('host' in byname[n]['inputSchema']['properties'] for n in HOSTED)
                 assert 'host' not in byname['exec']['inputSchema']['properties']
                 assert 'enum' not in byname['create']['inputSchema']['properties']['kernel']
+                assert byname['docs']['inputSchema']['properties'] == {}
+                cdoc = await text('docs', agent='sub1', cwd='/tmp')
+                assert cdoc.startswith('𝍁# clikernel\n\n') and cdoc.endswith('𝍁') and '# guide.py\n\nExtra guide.' in cdoc
 
                 init = await router.dispatch(jreq('initialize', 1, protocolVersion='2025-11-25', capabilities={}, clientInfo=dict(name='t', version='0')))
                 assert init['result']['serverInfo']['name'] == 'clikernel' and init['result']['protocolVersion'] == '2025-11-25'
 
-                assert 'ready' in await text('create', kernel='py')
+                created = await text('create', kernel='py')
+                assert 'ready' in created and 'docs()' in created
                 assert await text('exec', code='base') == '42'
 
                 assert 'ready' in await text('create', kernel='py', host='alt')
