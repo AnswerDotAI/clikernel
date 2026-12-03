@@ -2,6 +2,14 @@
 
 <!-- do not remove -->
 
+## 0.2.23
+
+### New Features
+
+- Move standard kernel startup into clikernel and add local docs() MCP tool ([#72](https://github.com/AnswerDotAI/clikernel/pull/72)), thanks to [@jph00](https://github.com/jph00)
+- Default omitted host to local gateway for HOSTED tools and update current gateway on create/use_kernel ([#71](https://github.com/AnswerDotAI/clikernel/issues/71))
+
+
 ## 0.2.22
 
 ### New Features
