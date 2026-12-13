@@ -75,14 +75,16 @@ def test_framing_paging_and_hooks():
     imgs = [dict(type='image', mimeType='image/png', data='x'*n) for n in (3, 2, 1)]
     assert [b['type'] for b in _cap_images(imgs, budget=4)] == ['image', 'text', 'image']
 
-    sample = ('café line\n' * 12).encode('utf-8')
+    sample = ('start\n𝍁' + 'café line\n'*12 + '𝍁\nend').encode()
     chunks, off = [], 0
     while off < len(sample):
-        ch, off = _page(sample, off, 70, lambda rem: f'\n[{rem} left]', full=True)
-        assert len(ch.encode('utf-8')) <= 70 and ch.startswith('𝍁') and ch.endswith('𝍁')
+        ch, off = _page(sample, off, 70, lambda rem: f'\n[{rem} left]')
+        assert len(ch.encode()) <= 70 and ch.count('𝍁')==2
         chunks.append(ch)
-    assert len(chunks) > 2 and chunks[0].endswith(' left]𝍁') and not chunks[-1].endswith(' left]𝍁')
-    assert ''.join(re.sub(r'\n\[\d+ left\]$', '', c[1:-1]) for c in chunks) == sample.decode('utf-8')
+    assert len(chunks)>2 and chunks[0].startswith('start\n𝍁') and chunks[-1].endswith('𝍁\nend')
+    assert all(c.endswith(' left]𝍁') for c in chunks[:-1]) and all(c.startswith('𝍁') for c in chunks[1:])
+    joined = ''.join(re.sub(r'\n\[\d+ left\]𝍁$', '', c if i==0 else c[1:]) for i,c in enumerate(chunks))
+    assert joined == sample.decode()
 
     ev = dict(hook_event_name='PreToolUse', tool_name='mcp__clikernel__exec', tool_input=dict(code='6*7'))
     assert agent_input(ev) is None and _hook_response(ev) is None
@@ -253,6 +255,13 @@ def test_router_and_stream_cli():
                 assert (await call('exec', code='import subprocess'))['isError']
                 router.quiet = False
 
+                mixed = await text('exec', code="""from pyskills.core import doc
+from re import findall
+doc(doc)
+findall('file[0-9]+', 'file1 and file2')
+raise ValueError('stop here')""")
+                _, docs, rest = mixed.split('𝍁')
+                assert 'def doc(' in docs and "['file1', 'file2']" in rest and 'ValueError' in rest
                 router.maxout = 350
                 expected = ''.join(f'row {i:02d} café\n' for i in range(40))
                 first_ch = await text('exec', code="print(''.join(f'row {i:02d} café\\n' for i in range(40)), end='')")
@@ -282,7 +291,7 @@ def test_router_and_stream_cli():
                 assert await text('exec', code='import os; print(os.environ["JUPYGATE_AGENT"], end="")', agent='sub1') == 'sub1'
                 await text('delete_kernel', agent='sub1')
                 recreated = await text('exec', code='from pyskills.core import doc; doc(doc)', agent='sub1')
-                assert recreated.startswith('𝍁New kernel for this subagent') and recreated.endswith('𝍁')
+                assert recreated.startswith('New kernel for this subagent') and '𝍁' in recreated and recreated.endswith('𝍁')
 
                 idle_r = Router(cfgd, url=g.url, agent_idle=0.15)
                 try:

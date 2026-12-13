@@ -41,6 +41,8 @@ The router checks each `exec` cell against built-in rules for mistakes agents of
 
 The router caps text replies to `--maxout` UTF-8 bytes (default 40,000; pass `0` to disable). When a reply exceeds that limit, the router saves the full output to a temporary file, returns the first chunk with the file path and remaining size, and serves subsequent chunks when you run `exec(code="%cont")` (or `exec(code="%cont <id>")` when several calls overflow in parallel).
 
+In one execution, `doc()` can return documentation alongside ordinary search results. Each protected output has its own `𝍁…𝍁` markers. If a page break falls inside a protected span, the router closes and reopens it across the break.
+
 ## Configuration
 
 Optional files under `$XDG_CONFIG_HOME/clikernel/` configure the router, usually under `~/.config/clikernel/`, or under the directory `clikernel-mcp --cfgdir` names:

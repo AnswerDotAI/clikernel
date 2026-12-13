@@ -52,34 +52,27 @@ def _cut_utf8(b, budget, snap=256):
     return end
 
 
-def _page(data, offset, budget, mk_footer, full=False):
-    wrap = 8 if full else 0
+def _page_mark(data, pos):
+    "Close or reopen a protected span at a page break. For odd counts the first and last markers delimit one span."
+    mark = '𝍁'.encode()
+    left, right = data.count(mark, 0, pos), data.count(mark, pos)
+    return '𝍁' if left and right and (left%2 or right%2) else ''
+
+
+def _page(data, offset, budget, mk_footer):
+    prefix = _page_mark(data, offset)
     tail = data[offset:]
-    if len(tail) + wrap <= budget:
-        body = tail.decode('utf-8')
-        return (f'𝍁{body}𝍁' if full else body), len(data)
-    avail = budget - wrap - len(mk_footer(len(tail)).encode('utf-8'))
+    if len(tail) + len(prefix.encode()) <= budget: return prefix + tail.decode(), len(data)
+    avail = budget - 8 - len(mk_footer(len(tail)).encode())  # room for both UTF-8 markers
     end = _cut_utf8(tail, max(1, avail))
-    body = tail[:end].decode('utf-8') + mk_footer(len(tail) - end)
-    return (f'𝍁{body}𝍁' if full else body), offset + end
-
-
-def _full_body(t): return t[1:-1] if len(t) >= 2 and t[0] == '𝍁' and t[-1] == '𝍁' else None
+    body = prefix + tail[:end].decode() + mk_footer(len(tail) - end)
+    return body + _page_mark(data, offset + end), offset + end
 
 
 def _stack(blocks):
     out = [dict(b) for b in blocks]
     for b in out[:-1]:
         if (t := b.get('text')) and not t.endswith('\n'): b['text'] = t + '\n'
-    if any((t := b.get('text')) is not None and _full_body(t.rstrip('\n')) is not None for b in out):
-        parts, rest = [], []
-        for b in out:
-            if (t := b.get('text')) is None: rest.append(b)
-            else:
-                body = t.rstrip('\n')
-                inner = _full_body(body)
-                parts.append((body if inner is None else inner) + t[len(body):])
-        return [dict(type='text', text='𝍁' + ''.join(parts) + '𝍁'), *rest]
     return out
 
 
@@ -152,11 +145,9 @@ class Router:
     def _cap_text(self, content, agent, note=''):
         note_blk = [dict(type='text', text=note)] if note else []
         if not self.maxout: return note_blk + content
-        joined = ''.join(b.get('text', '') for b in content if b['type'] == 'text')
+        data = ''.join(b.get('text', '') for b in content if b['type'] == 'text').encode()
         note_bytes = len(note.encode('utf-8')) + 1 if note else 0
-        if len(joined.encode('utf-8')) + note_bytes <= self.maxout: return note_blk + content
-        body = _full_body(joined)
-        full, data = body is not None, (joined if body is None else body).encode('utf-8')
+        if len(data) + note_bytes <= self.maxout: return note_blk + content
         if self._tmpdir is None: self._tmpdir = tempfile.TemporaryDirectory(prefix='clikernel-')
         self._out_seq += 1
         oid = str(self._out_seq)
@@ -164,9 +155,9 @@ class Router:
         path.write_bytes(data)
         total = len(data)
         mk_foot = lambda rem: f'\n[truncated: {rem:,} of {total:,} bytes left; full output: {path}; %cont or %cont {oid} for next]'
-        chunk, offset = _page(data, 0, self.maxout - note_bytes, mk_foot, full=full)
+        chunk, offset = _page(data, 0, self.maxout - note_bytes, mk_foot)
         if offset < total:
-            self._conts.setdefault(agent, {})[oid] = (path, offset, full, total)
+            self._conts.setdefault(agent, {})[oid] = (path, offset)
             self._last[agent] = oid
         return note_blk + [dict(type='text', text=chunk)] + [b for b in content if b['type'] != 'text']
 
@@ -176,15 +167,15 @@ class Router:
         if not key or key not in aconts:
             msg = f'No pending output with id {oid}.' if oid else 'No pending output to continue.'
             return dict(isError=True, content=[dict(type='text', text=msg)])
-        path, offset, full, total = aconts[key]
+        path, offset = aconts[key]
         data = path.read_bytes()
-        mk_foot = lambda rem: f'\n[{rem:,} of {total:,} bytes left; %cont or %cont {key} for next]'
-        chunk, new_offset = _page(data, offset, self.maxout, mk_foot, full=full)
-        if new_offset >= total:
+        mk_foot = lambda rem: f'\n[{rem:,} of {len(data):,} bytes left; %cont or %cont {key} for next]'
+        chunk, new_offset = _page(data, offset, self.maxout, mk_foot)
+        if new_offset >= len(data):
             aconts.pop(key, None)
             if self._last.get(agent) == key: self._last.pop(agent, None)
         else:
-            aconts[key] = (path, new_offset, full, total)
+            aconts[key] = (path, new_offset)
             self._last[agent] = key
         return dict(content=[dict(type='text', text=chunk)])
 
