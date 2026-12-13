@@ -2,6 +2,17 @@
 
 <!-- do not remove -->
 
+## 0.2.24
+
+### New Features
+
+- Catch ImportError in kernel startup fallback ([#73](https://github.com/AnswerDotAI/clikernel/pull/73)), thanks to [@kafkasl](https://github.com/kafkasl)
+
+### Bug Fixes
+
+- Preserve protected output spans across paging and kernel startup ([#74](https://github.com/AnswerDotAI/clikernel/pull/74)), thanks to [@jph00](https://github.com/jph00)
+
+
 ## 0.2.23
 
 ### New Features
