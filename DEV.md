@@ -52,7 +52,7 @@ When a tool reply's text exceeds `--maxout` UTF-8 bytes after counting any prepe
 
 `Router.dispatch` intercepts `%cont` and `%cont <id>` in `exec` before cell rules and before gateway forwarding, and ignores `%%cont`. Continuation state is keyed by `agent` with sequential IDs per caller so subagents and parallel tool calls on a shared `clikernel-mcp` process do not overwrite each other.
 
-When jupygate wraps a `full=True` output (such as `doc()`) in `𝍁…𝍁`, `Router` strips the outer markers before writing the temporary file and wraps every returned chunk as `𝍁<chunk><footer_text>𝍁`. The closing `𝍁` sits after the footer because `llmsurgery.compact.compact_result` checks the first and last characters. Both markers (8 UTF-8 bytes) count toward `--maxout`.
+Jupygate encloses each protected output (such as `doc()`) in `𝍁…𝍁`. The router preserves the original text in the overflow file. When a page break falls inside a protected span, `_page` closes it after the footer and reopens it at the start of the next page. It reserves eight UTF-8 bytes for these markers. An even number of markers delimits pairs. For an odd count, protection runs from the first to the last marker. A lone marker protects nothing.
 
 ## Testing
 
