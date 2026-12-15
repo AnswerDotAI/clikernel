@@ -17,6 +17,7 @@ from pathlib import Path
 import ast, httpx, os
 
 from fastcore.xdg import xdg_config_home
+from fastcore.net import norm_uds_url
 from jupyasyncclient import start_gateway
 from mcpmini.core import HTTPTransport, jreq
 from . import __version__, skill
@@ -34,9 +35,8 @@ class Gateway:
         token:str=None,   # Optional bearer auth token
         verify:bool=True, # Verify TLS certificates
     ):
-        client = httpx.AsyncClient(verify=verify, timeout=httpx.Timeout(None, connect=10))
         self.url, self._id = url, 0
-        self.tr = HTTPTransport(f"{url.rstrip('/')}/mcp", token=token, http_client=client)
+        self.tr = HTTPTransport(f"{norm_uds_url(url).rstrip('/')}/mcp", token=token, verify=verify, timeout=httpx.Timeout(None, connect=10))
 
     async def rpc(
         self,
@@ -141,7 +141,7 @@ def resolve(
     "Resolve an empty host, URL, or configured gateway name to `(url, token, verify)`."
     host = host or os.environ.get('CLIKERNEL_HOST') or ''
     if not host: return DEFAULT_URL, os.environ.get('CLIKERNEL_TOKEN'), True
-    if '://' in host: return host, os.environ.get('CLIKERNEL_TOKEN'), True
+    if '://' in host or host.lower().startswith('unix:'): return host, os.environ.get('CLIKERNEL_TOKEN'), True
     cfgdir = Path(cfgdir) if cfgdir else cfg_dir()
     g = gateways(cfgdir).get(host)
     if g is None: raise ValueError(f"unknown gateway {host!r}: not a URL, and not in {cfgdir/'gateways.toml'}")
