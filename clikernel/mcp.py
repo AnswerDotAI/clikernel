@@ -9,13 +9,13 @@ Before forwarding `exec`, the router intercepts `%cont` / `%cont <id>` to page t
 
 from contextlib import suppress
 from pathlib import Path
-import asyncio, httpx, json, os, re, signal, sys, tempfile, time
+import asyncio, httpx, json, re, signal, sys, tempfile, time
 
 from fastcore.basics import first
 from fastcore.script import call_parse, store_true
 from mcpmini.core import jerr, jresp, serve_stdio
 from . import __version__
-from .core import DEFAULT_URL, Gateway, default_gateway, read_docs, resolve, session_defaults
+from .core import Gateway, default_gateway, is_uds, read_docs, resolve, session_defaults
 from .rules import scan
 
 __all__ = ['Router', 'main', 'hook', 'agent_input', 'HOST_PARAM', 'HOSTED', 'MAXOUT', 'AGENT_IDLE', 'AGENT_KERNEL']
@@ -88,7 +88,7 @@ class Router:
         cfgdir:str|Path=None,        # Config dir for `session_defaults` and `gateways.toml` (standard dir if `None`)
         quiet:bool=False,            # Suppress startup output and advisory rule notes in replies
         maxout:int=MAXOUT,           # Max UTF-8 bytes per text reply (`0` or `None` disables capping)
-        url:str=DEFAULT_URL,         # Local gateway URL to try before spawning a child (ignored if `CLIKERNEL_HOST` is set)
+        url:str=None,                # Local gateway URL to try before spawning a child (default `JUPYGATE_URL` or `DEFAULT_URL`; ignored if `CLIKERNEL_HOST` is set)
         agent_idle:float=AGENT_IDLE, # Seconds before closing an idle subagent session (`0` or `None` disables)
     ):
         self.cfgdir, self.quiet, self.maxout, self.url, self.agent_idle = cfgdir, quiet, maxout, url, agent_idle
@@ -107,12 +107,16 @@ class Router:
             async with self._init_locks.setdefault(key, asyncio.Lock()):
                 if key not in self.sessions:
                     if not host and agent is not None: await self.session('')
-                    d = session_defaults(self.cfgdir, self.quiet, local=not host and not os.environ.get('CLIKERNEL_HOST'))
-                    if agent is not None: d['env'] = {**d.get('env', {}), 'JUPYGATE_AGENT': agent}
                     if not host and agent is None: s, self.child = await default_gateway(self.cfgdir, self.quiet, url=self.url)
-                    elif not host: s = await Gateway(self.sessions[('', None)].url, os.environ.get('CLIKERNEL_TOKEN'), True).initialize(d)
                     else:
-                        u, token, verify = resolve(host, self.cfgdir)
+                        if not host:
+                            m = self.sessions[('', None)]
+                            u, token, verify, local = m.url, m.token, m.verify, m.local
+                        else:
+                            u, token, verify = resolve(host, self.cfgdir)
+                            local = is_uds(u)
+                        d = session_defaults(self.cfgdir, self.quiet, local=local)
+                        if agent is not None: d['env'] = {**d.get('env', {}), 'JUPYGATE_AGENT': agent}
                         s = await Gateway(u, token, verify).initialize(d)
                     self.sessions[key] = s
                     if agent is not None:
@@ -182,6 +186,7 @@ class Router:
     async def _send(self, h, agent, msg):
         key, rid = (h, agent), msg['id']
         s = await self.session(h, agent)
+        if not s.local: msg['params'].get('arguments', {}).pop('cwd', None)
         self.inflight[rid] = s
         if agent is not None: self._last_used[key] = time.monotonic()
         try:
@@ -240,13 +245,12 @@ class Router:
             return jresp(id, dict(isError=True, content=[dict(type='text', text=' '.join(blocks) + ' (If the block seems wrong here, tell your user.)')]))
         host = args.pop('host', '') or ''
         h = host if tool in HOSTED else self.cur.setdefault(agent, self.cur.get(None, ''))
-        if h or os.environ.get('CLIKERNEL_HOST'): args.pop('cwd', None)
         cwd = args.pop('cwd', None) if tool == 'exec' else None
         gen = self._agent_gen.get((h, agent), 0) if agent is not None else 0
         try:
             s, res = await self._send(h, agent, msg)
             if agent is not None and tool == 'exec' and _is_no_current(res):
-                opened = await self._ensure_agent_kernel(h, agent, s, cwd, gen)
+                opened = await self._ensure_agent_kernel(h, agent, s, cwd if s.local else None, gen)
                 if isinstance(opened, dict): res = jresp(id, opened)
                 elif opened is not None:
                     _, res = await self._send(h, agent, msg)
