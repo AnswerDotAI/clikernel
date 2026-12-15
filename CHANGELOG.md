@@ -2,6 +2,13 @@
 
 <!-- do not remove -->
 
+## 0.2.25
+
+### New Features
+
+- Add Unix domain socket gateway support and require jupygate>=0.1.14 ([#75](https://github.com/AnswerDotAI/clikernel/pull/75)), thanks to [@jph00](https://github.com/jph00)
+
+
 ## 0.2.24
 
 ### New Features
