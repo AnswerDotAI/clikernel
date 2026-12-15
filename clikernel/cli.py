@@ -10,7 +10,7 @@ Running without `--kernel` creates a Python kernel and stops it on `exit`/`quit`
 import asyncio, secrets, signal, string, sys, termios, threading, traceback, tty
 
 from fastcore.script import call_parse
-from .core import Gateway, default_gateway, resolve, session_defaults
+from .core import Gateway, default_gateway, is_uds, resolve, session_defaults
 
 __all__ = ['main', 'serve_stream']
 
@@ -102,7 +102,7 @@ def main(
     async def _open():
         if not host: return await default_gateway()
         url, token, verify = resolve(host)
-        return await Gateway(url, token, verify).initialize(session_defaults(local=False)), None
+        return await Gateway(url, token, verify).initialize(session_defaults(local=is_uds(url))), None
     g, child = run(_open())
     info = run(g.text('use_kernel', kernel=kernel) if kernel else g.text('create', kernel='py'))
     stop = False

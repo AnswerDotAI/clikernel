@@ -117,7 +117,7 @@ def test_config_and_gateway():
             assert docs_txt.startswith('# clikernel\n\n') and '# guide.py\n\nGuide body.' in docs_txt and '# note.md\n\nhello' in docs_txt
             assert boot_calls()[:2] == ('docs()', 'doc(pysk)')
 
-            assert resolve() == (DEFAULT_URL, os.environ.get('CLIKERNEL_TOKEN'), True)
+            with modified_env('CLIKERNEL_HOST', 'JUPYGATE_URL'): assert resolve() == (DEFAULT_URL, os.environ.get('CLIKERNEL_TOKEN'), True)
             assert resolve('http://h:1/p') == ('http://h:1/p', os.environ.get('CLIKERNEL_TOKEN'), True)
             assert resolve('solveit', cfgd) == ('https://s.example.com/rusty', 'T', False)
             with pytest.raises(ValueError, match='gateways.toml'): resolve('nope', cfgd)

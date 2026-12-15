@@ -4,7 +4,7 @@
 
 `gateways.toml`, `extra-docs/`, and optional `startup.py` under `$XDG_CONFIG_HOME/clikernel/` (`~/.config/clikernel/`) configure remote gateways, extra router-served docs, and additional kernel startup. `session_defaults` packages built-in Python startup defaults plus optional `startup.py` as source so startup runs remotely without sharing files; local sessions also forward `cwd` and `os.environ`.
 
-`Gateway` owns one MCP session on one gateway. `default_gateway` connects to `CLIKERNEL_HOST` (remote-safe defaults), else tries the local `DEFAULT_URL`, else spawns a disposable child gateway (which the caller must stop). Ending a session stops its `autoclose` kernels while leaving attached or `autoclose=False` kernels running.
+`Gateway` owns one MCP session on one gateway. `default_gateway` connects to `CLIKERNEL_HOST` (local defaults for UDS, remote-safe otherwise), else tries `JUPYGATE_URL` or local `DEFAULT_URL`, else spawns a disposable child gateway (which the caller must stop). Ending a session stops its `autoclose` kernels while leaving attached or `autoclose=False` kernels running.
 
 `resolve` raises `ValueError` for unknown gateway names or conflicting token settings, and `Gateway.rpc` / `Gateway.text` raise `RuntimeError` on protocol or tool errors.
 """
@@ -17,14 +17,16 @@ from pathlib import Path
 import ast, httpx, os
 
 from fastcore.xdg import xdg_config_home
-from fastcore.net import norm_uds_url
+from fastcore.net import norm_uds_url, split_uds_url
 from jupyasyncclient import start_gateway
 from mcpmini.core import HTTPTransport, jreq
 from . import __version__, skill
 
-__all__ = ['Gateway', 'default_gateway', 'resolve', 'gateways', 'cfg_dir', 'read_docs', 'boot_calls', 'startup_src', 'session_defaults', 'DEFAULT_URL']
+__all__ = ['Gateway', 'default_gateway', 'resolve', 'gateways', 'cfg_dir', 'read_docs', 'boot_calls', 'startup_src', 'session_defaults', 'is_uds', 'DEFAULT_URL']
 
 DEFAULT_URL = 'http://127.0.0.1:8787'
+
+def is_uds(url): return bool(split_uds_url(url)[1])
 
 
 class Gateway:
@@ -35,7 +37,7 @@ class Gateway:
         token:str=None,   # Optional bearer auth token
         verify:bool=True, # Verify TLS certificates
     ):
-        self.url, self._id = url, 0
+        self.url, self.token, self.verify, self._id, self.local = url, token, verify, 0, False
         self.tr = HTTPTransport(f"{norm_uds_url(url).rstrip('/')}/mcp", token=token, verify=verify, timeout=httpx.Timeout(None, connect=10))
 
     async def rpc(
@@ -61,6 +63,7 @@ class Gateway:
             if defaults and not self.info.get('jupygate'):
                 raise RuntimeError(f'gateway at {self.url} did not acknowledge jupygate session defaults; upgrade the gateway')
             self.tr.proto = self.info['protocolVersion']
+            self.local = bool(defaults and 'cwd' in defaults)
             await self.tr.send(jreq('notifications/initialized'))
             return self
         except BaseException:
@@ -99,14 +102,14 @@ class Gateway:
 async def default_gateway(
     cfgdir:str|Path=None, # Config directory for `session_defaults` and `gateways.toml` (default `cfg_dir()`)
     quiet:bool=False,     # Suppress startup output in replies
-    url:str=DEFAULT_URL,  # Local gateway URL to try before spawning a child (ignored when `CLIKERNEL_HOST` is set)
+    url:str=None,         # Local gateway URL to try before spawning a child (default `JUPYGATE_URL` or `DEFAULT_URL`; ignored when `CLIKERNEL_HOST` is set)
 ) -> tuple[Gateway, object]: # `(gateway, child)` where `child` is `None` if an existing gateway was reused
     "Return an initialized `Gateway` and any newly spawned child process (which the caller must stop)."
-    if host := os.environ.get('CLIKERNEL_HOST'):
-        u, token, verify = resolve(host, cfgdir)
-        return await Gateway(u, token, verify).initialize(session_defaults(cfgdir, quiet, local=False)), None
+    u, token, verify = resolve('', cfgdir)
+    if os.environ.get('CLIKERNEL_HOST'):
+        return await Gateway(u, token, verify).initialize(session_defaults(cfgdir, quiet, local=is_uds(u))), None
     d = session_defaults(cfgdir, quiet, local=True)
-    try: return await Gateway(url, os.environ.get('CLIKERNEL_TOKEN'), True).initialize(d), None
+    try: return await Gateway(url or u, token, verify).initialize(d), None
     except httpx.ConnectError:
         child = start_gateway()
         try: return await Gateway(child.url).initialize(d), child
@@ -140,7 +143,7 @@ def resolve(
 ) -> tuple[str, str|None, bool]: # `(url, token, verify)`
     "Resolve an empty host, URL, or configured gateway name to `(url, token, verify)`."
     host = host or os.environ.get('CLIKERNEL_HOST') or ''
-    if not host: return DEFAULT_URL, os.environ.get('CLIKERNEL_TOKEN'), True
+    if not host: return os.environ.get('JUPYGATE_URL') or DEFAULT_URL, os.environ.get('CLIKERNEL_TOKEN'), True
     if '://' in host or host.lower().startswith('unix:'): return host, os.environ.get('CLIKERNEL_TOKEN'), True
     cfgdir = Path(cfgdir) if cfgdir else cfg_dir()
     g = gateways(cfgdir).get(host)
