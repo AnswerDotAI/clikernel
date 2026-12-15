@@ -2,6 +2,13 @@
 
 <!-- do not remove -->
 
+## 0.2.26
+
+### Bug Fixes
+
+- Treat UDS gateways as local and check JUPYGATE_URL by default ([#76](https://github.com/AnswerDotAI/clikernel/pull/76)), thanks to [@jph00](https://github.com/jph00)
+
+
 ## 0.2.25
 
 ### New Features
