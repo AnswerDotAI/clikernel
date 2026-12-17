@@ -139,11 +139,9 @@ class Router:
     async def tools(self) -> list[dict]:
         "Return local gateway tools with `host` added to `HOSTED` tools, `create.kernel` enum unconstrained, and the local `docs` tool."
         ts = await (await self.session()).tools()
-        names = ', '.join(gateways(self.cfgdir))
-        hp = dict(HOST_PARAM, description=f'Gateway to target: a gateways.toml name ({names}); omit or empty for the default local gateway') if names else dict(HOST_PARAM)
         for t in ts:
             props = t['inputSchema'].setdefault('properties', {})
-            if t['name'] in HOSTED: props['host'] = dict(hp)
+            if t['name'] in HOSTED: props['host'] = dict(HOST_PARAM)
             if t['name'] == 'create' and 'kernel' in props: props['kernel'].pop('enum', None)
         return [*ts, _DOCS_TOOL]
 
