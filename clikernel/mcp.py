@@ -15,7 +15,7 @@ from fastcore.basics import first
 from fastcore.script import call_parse, store_true
 from mcpmini.core import jerr, jresp, serve_stdio
 from . import __version__
-from .core import Gateway, default_gateway, is_uds, read_docs, resolve, session_defaults
+from .core import Gateway, default_gateway, gateways, is_uds, read_docs, resolve, session_defaults
 from .rules import scan
 
 __all__ = ['Router', 'main', 'hook', 'agent_input', 'HOST_PARAM', 'HOSTED', 'MAXOUT', 'AGENT_IDLE', 'AGENT_KERNEL']
@@ -139,9 +139,11 @@ class Router:
     async def tools(self) -> list[dict]:
         "Return local gateway tools with `host` added to `HOSTED` tools, `create.kernel` enum unconstrained, and the local `docs` tool."
         ts = await (await self.session()).tools()
+        names = ', '.join(gateways(self.cfgdir))
+        hp = dict(HOST_PARAM, description=f'Gateway to target: a gateways.toml name ({names}); omit or empty for the default local gateway') if names else dict(HOST_PARAM)
         for t in ts:
             props = t['inputSchema'].setdefault('properties', {})
-            if t['name'] in HOSTED: props['host'] = dict(HOST_PARAM)
+            if t['name'] in HOSTED: props['host'] = dict(hp)
             if t['name'] == 'create' and 'kernel' in props: props['kernel'].pop('enum', None)
         return [*ts, _DOCS_TOOL]
 
@@ -264,8 +266,11 @@ class Router:
                     if tool == 'create' and (k := args.get('kernel')): self._main_kernel[h] = k
                     else: self._main_kernel.pop(h, None)
             content = _cap_images(res['result']['content'])
-            if tool == 'create' and not res['result'].get('isError') and not self.quiet:
-                content = _stack(content + [dict(type='text', text=_DOCS_HINT)])
+            if tool == 'create' and not res['result'].get('isError'):
+                others = [k for k in ('default', *gateways(self.cfgdir)) if k != (h or 'default')]
+                gw_note = f"Gateway: {h or 'default'} (other gateways: {', '.join(others)} — tell user which gateway is active and what others are available)" if others else ''
+                tail = '\n'.join(x for x in ('' if self.quiet else _DOCS_HINT, gw_note) if x)
+                if tail: content = _stack(content + [dict(type='text', text=tail)])
             note = ''.join(f'<note>\n{r.note}\n</note>\n' for r in fired) if fired and not self.quiet else ''
             res['result']['content'] = self._cap_text(content, agent, note=note)
         return res

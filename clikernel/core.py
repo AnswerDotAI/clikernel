@@ -137,6 +137,12 @@ def gateways(
     return p.read_toml().get('gateways', {}) if p.exists() else {}
 
 
+def _gateways_summary(cfgdir=None):
+    if not (gws := gateways(cfgdir)): return ''
+    items = ', '.join(f"`{k}` ({v['url']})" for k, v in gws.items())
+    return f"- gateways (`host=`): default (local), {items}"
+
+
 def resolve(
     host:str='',          # Empty string (default local), full URL, or `gateways.toml` name (falls back to `CLIKERNEL_HOST`)
     cfgdir:str|Path=None, # Config directory for `gateways.toml` lookup (default `cfg_dir()`)
@@ -172,6 +178,7 @@ def read_docs(
             txt = p.read_text()
             body = (ast.get_docstring(ast.parse(txt)) or '').strip() if p.suffix == '.py' else txt.strip()
             if body: sections.append(f'# {p.name}\n\n{body}')
+    if gw := _gateways_summary(cfgdir): sections.append(f'# gateways\n\n{gw}')
     return '\n\n'.join(sections)
 
 
