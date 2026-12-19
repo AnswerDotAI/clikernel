@@ -90,8 +90,11 @@ class Router:
         maxout:int=MAXOUT,           # Max UTF-8 bytes per text reply (`0` or `None` disables capping)
         url:str=None,                # Local gateway URL to try before spawning a child (default `JUPYGATE_URL` or `DEFAULT_URL`; ignored if `CLIKERNEL_HOST` is set)
         agent_idle:float=AGENT_IDLE, # Seconds before closing an idle subagent session (`0` or `None` disables)
+        no_block:bool=False,         # Disable blocking cell rules (for isolated sandboxes)
+        default_kernel:str=None,     # Kernel spec to auto-create on first `exec` when none is selected
     ):
         self.cfgdir, self.quiet, self.maxout, self.url, self.agent_idle = cfgdir, quiet, maxout, url, agent_idle
+        self.no_block, self.default_kernel = no_block, default_kernel
         self.sessions, self.cur, self.inflight, self.child, self._main_kernel = {}, {}, {}, None, {}
         self._tmpdir, self._out_seq, self._conts, self._last = None, 0, {}, {}
         self._init_locks, self._agent_locks, self._agent_gen, self._last_used, self._reaper = {}, {}, {}, {}, None
@@ -218,18 +221,19 @@ class Router:
                 return m.group(1)
         return None
 
-    async def _ensure_agent_kernel(self, h, agent, s, cwd, gen):
+    async def _ensure_kernel(self, h, agent, s, cwd, gen):
         key = (h, agent)
         async with self._agent_locks.setdefault(key, asyncio.Lock()):
             if self._agent_gen.get(key, 0) != gen: return []
-            impl = await self._parent_kernel(h)
+            impl = (await self._parent_kernel(h) if agent is not None else None) or self.default_kernel
             if not impl: return None
             kw = dict(kernel=impl)
             if cwd: kw['cwd'] = cwd
             r = await s.call('create', **kw)
             if r.get('isError'): return r
             self._agent_gen[key] = gen + 1
-            content = [dict(type='text', text=AGENT_KERNEL), *r['content']]
+            if agent is None: self._main_kernel[h] = impl
+            content = ([dict(type='text', text=AGENT_KERNEL)] if agent is not None else []) + list(r['content'])
             return _stack(content + [dict(type='text', text=_DOCS_HINT)]) if not self.quiet else content
 
     async def _dispatch_call(self, id, msg):
@@ -241,16 +245,16 @@ class Router:
             return jresp(id, dict(content=self._cap_text([dict(type='text', text=f'𝍁{read_docs(self.cfgdir)}𝍁')], agent)))
         if tool == 'exec' and (m := _CONT_RE.match(args.get('code', '').strip())): return jresp(id, self._cont(agent, m.group(1)))
         fired = scan(args.get('code', '')) if tool == 'exec' else []
-        if blocks := [r.note for r in fired if r.block]:
+        if not self.no_block and (blocks := [r.note for r in fired if r.block]):
             return jresp(id, dict(isError=True, content=[dict(type='text', text=' '.join(blocks) + ' (If the block seems wrong here, tell your user.)')]))
         host = args.pop('host', '') or ''
         h = host if tool in HOSTED else self.cur.setdefault(agent, self.cur.get(None, ''))
         cwd = args.pop('cwd', None) if tool == 'exec' else None
-        gen = self._agent_gen.get((h, agent), 0) if agent is not None else 0
+        gen = self._agent_gen.get((h, agent), 0)
         try:
             s, res = await self._send(h, agent, msg)
-            if agent is not None and tool == 'exec' and _is_no_current(res):
-                opened = await self._ensure_agent_kernel(h, agent, s, cwd if s.local else None, gen)
+            if (agent is not None or (self.default_kernel and s.local)) and tool == 'exec' and _is_no_current(res):
+                opened = await self._ensure_kernel(h, agent, s, cwd if s.local else None, gen)
                 if isinstance(opened, dict): res = jresp(id, opened)
                 elif opened is not None:
                     _, res = await self._send(h, agent, msg)
@@ -314,13 +318,15 @@ class Router:
 
 @call_parse
 def main(
-    quiet:store_true=False, # Keep startup output and rule notes out of replies
-    cfgdir:str=None,        # Directory holding `startup.py` and `gateways.toml` (`~/.config/clikernel/` if unset)
-    maxout:int=MAXOUT,      # Max UTF-8 bytes per text reply (`0` disables capping)
+    quiet:store_true=False,    # Keep startup output and rule notes out of replies
+    no_block:store_true=False, # Disable blocking cell rules (for isolated sandboxes)
+    default_kernel:str=None,   # Kernel spec to auto-create on first `exec` when none is selected
+    cfgdir:str=None,           # Directory holding `startup.py` and `gateways.toml` (`~/.config/clikernel/` if unset)
+    maxout:int=MAXOUT,         # Max UTF-8 bytes per text reply (`0` disables capping)
 ) -> None:
     "Run the `clikernel-mcp` stdio MCP server."
     async def _main():
-        router = Router(cfgdir, quiet=quiet, maxout=maxout)
+        router = Router(cfgdir, quiet=quiet, no_block=no_block, default_kernel=default_kernel, maxout=maxout)
         loop, task = asyncio.get_running_loop(), asyncio.current_task()
         signal.signal(signal.SIGTERM, lambda *_: loop.call_soon_threadsafe(task.cancel))
         try: await serve_stdio(router)
