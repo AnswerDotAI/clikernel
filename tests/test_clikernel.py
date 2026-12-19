@@ -304,6 +304,15 @@ raise ValueError('stop here')""")
                     assert ('', 'ephem') not in idle_r.sessions and ekid not in [k['id'] for k in httpx.get(f'{g.url}/api/kernels').json()]
                 finally: await idle_r.aclose()
 
+                auto_r = Router(cfgd, url=g.url, quiet=True, no_block=True, default_kernel='py')
+                try:
+                    a1, a2 = await asyncio.gather(auto_r.dispatch(jtool('exec', 1, code='import subprocess; base')),
+                                                  auto_r.dispatch(jtool('exec', 2, code='1 + 1')))
+                    assert not a1['result'].get('isError') and _txt(a1['result']).endswith('42')
+                    assert not a2['result'].get('isError') and _txt(a2['result']).endswith('2')
+                    assert sum('created kernel ' in _txt(x['result']) for x in (a1, a2)) == 1
+                finally: await auto_r.aclose()
+
                 await router.aclose()
                 assert router.child is None and not tmpdir.exists()
                 assert httpx.get(f'{g.url}/api/kernels').json() == [] and httpx.get(f'{g2.url}/api/kernels').json() == []
