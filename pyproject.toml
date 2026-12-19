@@ -21,7 +21,7 @@ dependencies = [
   "jupygate>=0.1.14",
   "ipymini>=0.1.31",
   "httpx",
-  "execnb>=0.3.5",
+  "ipycore>=0.1.0",
 ]
 version = "0.2.27"
 
