@@ -14,8 +14,7 @@ import asyncio, httpx, json, re, signal, sys, tempfile, time
 from fastcore.basics import first
 from fastcore.script import call_parse, store_true
 from mcpmini.core import jerr, jresp, serve_stdio
-from . import __version__
-from .core import Gateway, default_gateway, is_uds, read_docs, resolve, session_defaults
+from .core import Gateway, default_gateway, is_uds, read_docs, resolve, session_defaults, _identity
 from .rules import scan
 
 __all__ = ['Router', 'main', 'hook', 'agent_input', 'HOST_PARAM', 'HOSTED', 'MAXOUT', 'AGENT_IDLE', 'AGENT_KERNEL']
@@ -281,7 +280,7 @@ class Router:
             if method == 'initialize':
                 info = (await self.session()).info
                 return jresp(id, dict(protocolVersion=msg['params'].get('protocolVersion', '2025-06-18'), capabilities=dict(tools={}),
-                    serverInfo=dict(name='clikernel', version=__version__), instructions=info.get('instructions')))
+                    serverInfo=_identity(), instructions=info.get('instructions')))
             if id is None:
                 if method == 'notifications/cancelled' and (s := self.inflight.get(msg['params'].get('requestId'))) is not None:
                     await s.tr.send(msg)

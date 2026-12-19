@@ -12,6 +12,7 @@
 # - title: Gateway sessions and configuration
 
 from contextlib import suppress
+from importlib.metadata import version
 from importlib.resources import files
 from pathlib import Path
 import ast, httpx, os
@@ -20,12 +21,13 @@ from fastcore.xdg import xdg_config_home
 from fastcore.net import norm_uds_url, split_uds_url
 from jupyasyncclient import start_gateway
 from mcpmini.core import HTTPTransport, jreq
-from . import __version__, skill
+from . import skill
 
 __all__ = ['Gateway', 'default_gateway', 'resolve', 'gateways', 'cfg_dir', 'read_docs', 'boot_calls', 'startup_src', 'session_defaults', 'is_uds', 'DEFAULT_URL']
 
 DEFAULT_URL = 'http://127.0.0.1:8787'
 
+def _identity(): return dict(name='clikernel', version=version('clikernel'))
 def is_uds(url): return bool(split_uds_url(url)[1])
 
 
@@ -59,7 +61,7 @@ class Gateway:
         await self.tr.start()
         try:
             self.info = await self.rpc('initialize', protocolVersion='2025-11-25', capabilities={},
-                clientInfo=dict(name='clikernel', version=__version__), jupygate=defaults or {})
+                clientInfo=_identity(), jupygate=defaults or {})
             if defaults and not self.info.get('jupygate'):
                 raise RuntimeError(f'gateway at {self.url} did not acknowledge jupygate session defaults; upgrade the gateway')
             self.tr.proto = self.info['protocolVersion']

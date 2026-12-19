@@ -4,7 +4,6 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "clikernel"
-dynamic = ["version"]
 description = "Serve persistent Jupyter kernels to LLMs as concise text, over MCP or a plain stream protocol"
 readme = "README.md"
 requires-python = ">=3.11"
@@ -24,6 +23,7 @@ dependencies = [
   "httpx",
   "execnb>=0.3.5",
 ]
+version = "0.2.27"
 
 [project.optional-dependencies]
 dev = [
@@ -47,9 +47,6 @@ solveit-login = "clikernel.login:main"
 
 [project.entry-points.fastship]
 clikernel = "clikernel._modidx:d"
-
-[tool.setuptools.dynamic]
-version = { attr = "clikernel.__version__" }
 
 [tool.setuptools.packages.find]
 include = ["clikernel"]
