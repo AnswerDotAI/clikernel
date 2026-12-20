@@ -13,7 +13,7 @@ assert scan('def broken(') == []
 
 import ast, re, tokenize
 from io import StringIO
-from ipycore.inputtransformer2 import TransformerManager
+from ipycore.transform import transform_cell
 from fastcore.basics import store_attr
 
 __all__ = ['Rule', 'scan', 'RULES']
@@ -32,12 +32,11 @@ class Rule:
 
 
 RULES = []
-_tm = TransformerManager()
 
 
 def _transform(src):
     "IPython-transform `src` so magics and `!` escapes parse; the raw text comes back if transformation fails."
-    try: return _tm.transform_cell(src)
+    try: return transform_cell(src)
     except Exception: return src
 
 
