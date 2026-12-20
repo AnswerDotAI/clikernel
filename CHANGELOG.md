@@ -2,6 +2,15 @@
 
 <!-- do not remove -->
 
+## 0.2.27
+
+### New Features
+
+- Use ipycore.transform.transform_cell and bump ipycore/ipymini floors ([#81](https://github.com/AnswerDotAI/clikernel/pull/81)), thanks to [@jph00](https://github.com/jph00)
+- Require ipymini>=0.1.33 ([#80](https://github.com/AnswerDotAI/clikernel/pull/80)), thanks to [@jph00](https://github.com/jph00)
+- Switch rules cell transformation from execnb to ipycore ([#79](https://github.com/AnswerDotAI/clikernel/pull/79)), thanks to [@jph00](https://github.com/jph00)
+
+
 ## 0.2.26
 
 ### Bug Fixes
