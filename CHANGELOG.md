@@ -2,6 +2,13 @@
 
 <!-- do not remove -->
 
+## 0.2.29
+
+### New Features
+
+- Use gateway metadata to select subagent kernels ([#83](https://github.com/AnswerDotAI/clikernel/pull/83)), thanks to [@jph00](https://github.com/jph00)
+
+
 ## 0.2.28
 
 ### Bug Fixes
