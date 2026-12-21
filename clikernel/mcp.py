@@ -202,8 +202,7 @@ class Router:
             if self.sessions.get(key) is s: self.sessions.pop(key)
             return
         if r.get('isError'): return
-        for b in r['content']:
-            if m := re.search(r'\bkernel=(\S+).*<- current$', b.get('text', ''), re.M): return m[1]
+        return r['_meta']['current_kernel']
 
     async def _forward(self, key, msg, cwd):
         host, agent = key
