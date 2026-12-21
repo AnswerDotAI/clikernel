@@ -2,6 +2,13 @@
 
 <!-- do not remove -->
 
+## 0.2.28
+
+### Bug Fixes
+
+- Check the selected kernel before starting a fork ([#82](https://github.com/AnswerDotAI/clikernel/pull/82)), thanks to [@jph00](https://github.com/jph00)
+
+
 ## 0.2.27
 
 ### New Features
