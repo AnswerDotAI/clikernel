@@ -41,6 +41,9 @@ def test_rules():
     assert not _fires('s = r"""a\\nb"""', 'rawstr') and not _fires('s = """plain"""', 'rawstr')
     assert _fires('addr = lnhash(3, line)', 'hashcalc') and _fires('line_hash(s)', 'hashcalc')
 
+    qualified = "('f:1|aa|', 'a', 'a longer replacement line here')"
+    assert _fires(f'file_exhash({qualified})', 'tuple_payload')
+    assert not _fires(f"file_exhash(('f:1|aa|', 'd'), {qualified})", 'tuple_payload')
     hit_tp = ("file_exhash(p, (a, 'c', 'a longer replacement line here'))", 'file_exhash(p, (a, "a", "it\'s"))',
         "cell_exhash(p, cid, (a, 'i', 'x = \\\\n'))", "exhash(t, [(a, 'c', 'a longer replacement line here')])")
     quiet_tp = ("file_exhash(p, (a, 'c', 'metric'))", "file_exhash(p, (a, 's', 'longer than twenty chars ok'))",
@@ -292,6 +295,9 @@ raise ValueError('stop here')""")
                 await text('delete_kernel', agent='sub1')
                 recreated = await text('exec', code='from pyskills.core import doc; doc(doc)', agent='sub1')
                 assert recreated.startswith('New kernel for this subagent') and '𝍁' in recreated and recreated.endswith('𝍁')
+                await text('delete_kernel', kernel=kid, agent='cwd-test')
+                missing = await call('exec', code='1', agent='orphan')
+                assert missing.get('isError') and 'no current kernel' in _txt(missing)
 
                 idle_r = Router(cfgd, url=g.url, agent_idle=0.15)
                 try:
@@ -307,43 +313,45 @@ raise ValueError('stop here')""")
                 await router.aclose()
                 assert router.child is None and not tmpdir.exists()
                 assert httpx.get(f'{g.url}/api/kernels').json() == [] and httpx.get(f'{g2.url}/api/kernels').json() == []
-
-                cmd = shutil.which('clikernel')
-                assert cmd
-                env = os.environ | {'CLIKERNEL_HOST': g.url, 'XDG_CONFIG_HOME': str(cfgd)}
-                async def read_until(stream, delim):
-                    lines = []
-                    while (line := (await asyncio.wait_for(stream.readline(), 30)).decode().rstrip('\n')) != delim: lines.append(line)
-                    return lines
-                async def ask(proc, delim, code):
-                    proc.stdin.write((code + '\n').encode())
-                    await proc.stdin.drain()
-                    assert (await proc.stdout.readline()).decode().rstrip('\n') == '.'
-                    return '\n'.join(await read_until(proc.stdout, delim))
-                async def open_cli(*args):
-                    p = await asyncio.create_subprocess_exec(cmd, *args, env=env,
-                        stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE)
-                    b = await read_until(p.stdout, _MARKER)
-                    return p, (await p.stdout.readline()).decode().rstrip('\n'), b
-                proc, delim, banner = await open_cli()
-                assert any('created kernel' in line for line in banner)
-                assert await ask(proc, delim, 'x = 21') == '' and await ask(proc, delim, 'x*2') == '42'
-                assert 'CPU times' in await ask(proc, delim, f'--\n%%time\ny = x + 1\n{delim}')
-                assert await ask(proc, delim, 'y') == '22'
-                await ask(proc, delim, 'exit')
-                await proc.wait()
-                assert httpx2.get(f'{g.url}/api/kernels').json() == []
-
-                ext = httpx2.post(f'{g.url}/api/kernels').json()['id']
-                try:
-                    p2, d2, _ = await open_cli('--kernel', ext[:8])
-                    assert await ask(p2, d2, 'z = 99') == ''
-                    await ask(p2, d2, 'exit')
-                    await p2.wait()
-                    assert [k['id'] for k in httpx2.get(f'{g.url}/api/kernels').json()] == [ext]
-                finally: httpx2.delete(f'{g.url}/api/kernels/{ext}')
+                await _stream_cli(g, cfgd)
             finally:
                 await router.aclose()
                 g.stop()
                 g2.stop()
     asyncio.run(_run())
+
+
+async def _stream_cli(g, cfgd):
+    cmd = shutil.which('clikernel')
+    assert cmd
+    env = os.environ | {'CLIKERNEL_HOST': g.url, 'XDG_CONFIG_HOME': str(cfgd)}
+    async def read_until(stream, delim):
+        end = (delim+'\n').encode()
+        return (await asyncio.wait_for(stream.readuntil(end), 30)).removesuffix(end).removesuffix(b'\n').decode()
+    async def ask(proc, delim, code):
+        proc.stdin.write((code + '\n').encode())
+        await proc.stdin.drain()
+        assert (await proc.stdout.readline()).decode().rstrip('\n') == '.'
+        return await read_until(proc.stdout, delim)
+    async def open_cli(*args):
+        p = await asyncio.create_subprocess_exec(cmd, *args, env=env,
+            stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE)
+        b = await read_until(p.stdout, _MARKER)
+        return p, (await p.stdout.readline()).decode().rstrip('\n'), b
+    proc, delim, banner = await open_cli()
+    assert 'created kernel' in banner
+    assert await ask(proc, delim, 'x = 21') == '' and await ask(proc, delim, 'x*2') == '42'
+    assert 'CPU times' in await ask(proc, delim, f'--\n%%time\ny = x + 1\n{delim}')
+    assert await ask(proc, delim, 'y') == '22'
+    await ask(proc, delim, 'exit')
+    await proc.wait()
+    assert httpx2.get(f'{g.url}/api/kernels').json() == []
+
+    ext = httpx2.post(f'{g.url}/api/kernels').json()['id']
+    try:
+        p2, d2, _ = await open_cli('--kernel', ext[:8])
+        assert await ask(p2, d2, 'z = 99') == ''
+        await ask(p2, d2, 'exit')
+        await p2.wait()
+        assert [k['id'] for k in httpx2.get(f'{g.url}/api/kernels').json()] == [ext]
+    finally: httpx2.delete(f'{g.url}/api/kernels/{ext}')

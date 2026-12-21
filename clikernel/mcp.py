@@ -7,6 +7,7 @@ Before forwarding `exec`, the router intercepts `%cont` / `%cont <id>` to page t
 # - order: 2
 # - title: MCP router and hooks
 
+from collections import defaultdict
 from contextlib import suppress
 from pathlib import Path
 import asyncio, httpx, json, re, signal, sys, tempfile, time
@@ -91,9 +92,9 @@ class Router:
         agent_idle:float=AGENT_IDLE, # Seconds before closing an idle subagent session (`0` or `None` disables)
     ):
         self.cfgdir, self.quiet, self.maxout, self.url, self.agent_idle = cfgdir, quiet, maxout, url, agent_idle
-        self.sessions, self.cur, self.inflight, self.child, self._main_kernel = {}, {}, {}, None, {}
+        self.sessions, self.cur, self.inflight, self.child = {}, {}, {}, None
         self._tmpdir, self._out_seq, self._conts, self._last = None, 0, {}, {}
-        self._init_locks, self._agent_locks, self._agent_gen, self._last_used, self._reaper = {}, {}, {}, {}, None
+        self._locks, self._agent_gen, self._last_used, self._reaper = defaultdict(asyncio.Lock), {}, {}, None
 
     async def session(
         self,
@@ -101,28 +102,27 @@ class Router:
         agent:str=None, # Optional subagent identifier for isolated session/kernel
     ) -> Gateway:       # Initialized `Gateway` session for `(host, agent)`
         "Return the `Gateway` session for `(host, agent)`, initializing it on first use."
-        key = (host, agent)
-        if key not in self.sessions:
-            async with self._init_locks.setdefault(key, asyncio.Lock()):
-                if key not in self.sessions:
-                    if not host and agent is not None: await self.session('')
-                    if not host and agent is None: s, self.child = await default_gateway(self.cfgdir, self.quiet, url=self.url)
-                    else:
-                        if not host:
-                            m = self.sessions[('', None)]
-                            u, token, verify, local = m.url, m.token, m.verify, m.local
-                        else:
-                            u, token, verify = resolve(host, self.cfgdir)
-                            local = is_uds(u)
-                        d = session_defaults(self.cfgdir, self.quiet, local=local)
-                        if agent is not None: d['env'] = {**d.get('env', {}), 'JUPYGATE_AGENT': agent}
-                        s = await Gateway(u, token, verify).initialize(d)
-                    self.sessions[key] = s
-                    if agent is not None:
-                        self._last_used[key] = time.monotonic()
-                        if self.agent_idle and (self._reaper is None or self._reaper.done()):
-                            self._reaper = asyncio.create_task(self._reap_agents())
-        return self.sessions[key]
+        key = host, agent
+        async with self._locks[key]:
+            if key in self.sessions: return self.sessions[key]
+            if not host and agent is None:
+                s, self.child = await default_gateway(self.cfgdir, self.quiet, url=self.url)
+            else:
+                if host:
+                    url, token, verify = resolve(host, self.cfgdir)
+                    local = is_uds(url)
+                else:
+                    parent = await self.session()
+                    url, token, verify, local = parent.url, parent.token, parent.verify, parent.local
+                d = session_defaults(self.cfgdir, self.quiet, local=local)
+                if agent is not None: d.setdefault('env', {})['JUPYGATE_AGENT'] = agent
+                s = await Gateway(url, token, verify).initialize(d)
+            self.sessions[key] = s
+            if agent is not None:
+                self._last_used[key] = time.monotonic()
+                if self.agent_idle and (self._reaper is None or self._reaper.done()):
+                    self._reaper = asyncio.create_task(self._reap_agents())
+            return s
 
     async def _reap_agents(self):
         while self._last_used:
@@ -182,91 +182,78 @@ class Router:
             self._last[agent] = key
         return dict(content=[dict(type='text', text=chunk)])
 
-    async def _send(self, h, agent, msg):
-        key, rid = (h, agent), msg['id']
-        s = await self.session(h, agent)
-        if not s.local: msg['params'].get('arguments', {}).pop('cwd', None)
-        self.inflight[rid] = s
-        if agent is not None: self._last_used[key] = time.monotonic()
-        try:
+    async def _send(self, key, msg):
+        for retry in (False, True):
+            s = self.inflight[msg['id']] = await self.session(*key)
+            if not s.local: msg['params']['arguments'].pop('cwd', None)
             try: return s, await s.tr.send(msg)
             except httpx.HTTPStatusError as e:
-                if e.response.status_code != 404: raise
-                self.sessions.pop(key, None)
-                if agent is None: self._main_kernel.pop(h, None)
-                s = await self.session(h, agent)
-                self.inflight[rid] = s
-                return s, await s.tr.send(msg)
-        finally:
-            if agent is not None and key in self.sessions: self._last_used[key] = time.monotonic()
+                if e.response.status_code != 404 or retry: raise
+                if self.sessions.get(key) is s: self.sessions.pop(key)
+            finally:
+                if key[1] is not None and key in self.sessions: self._last_used[key] = time.monotonic()
 
-    async def _parent_kernel(self, h):
-        if not (s := self.sessions.get((h, None))): return None
-        if impl := self._main_kernel.get(h): return impl
+    async def _parent_kernel(self, host):
+        key = host, None
+        if not (s := self.sessions.get(key)): return
         try: r = await s.call('list_kernels')
         except httpx.HTTPStatusError as e:
             if e.response.status_code != 404: raise
-            self.sessions.pop((h, None), None)
-            self._main_kernel.pop(h, None)
-            return None
-        if r.get('isError'): return None
-        txt = ''.join(b.get('text', '') for b in r.get('content', []) if b['type'] == 'text')
-        for line in txt.splitlines():
-            if line.endswith('<- current') and (m := re.search(r'\bkernel=(\S+)', line)):
-                self._main_kernel[h] = m.group(1)
-                return m.group(1)
-        return None
+            if self.sessions.get(key) is s: self.sessions.pop(key)
+            return
+        if r.get('isError'): return
+        for b in r['content']:
+            if m := re.search(r'\bkernel=(\S+).*<- current$', b.get('text', ''), re.M): return m[1]
 
-    async def _ensure_agent_kernel(self, h, agent, s, cwd, gen):
-        key = (h, agent)
-        async with self._agent_locks.setdefault(key, asyncio.Lock()):
-            if self._agent_gen.get(key, 0) != gen: return []
-            impl = await self._parent_kernel(h)
-            if not impl: return None
-            kw = dict(kernel=impl)
-            if cwd: kw['cwd'] = cwd
-            r = await s.call('create', **kw)
-            if r.get('isError'): return r
-            self._agent_gen[key] = gen + 1
-            content = [dict(type='text', text=AGENT_KERNEL), *r['content']]
-            return _stack(content + [dict(type='text', text=_DOCS_HINT)]) if not self.quiet else content
+    async def _forward(self, key, msg, cwd):
+        host, agent = key
+        gen = self._agent_gen.get(key, 0)
+        s, res = await self._send(key, msg)
+        if agent is None or msg['params']['name'] != 'exec' or not _is_no_current(res): return res
+        opened = []
+        async with self._locks[key]:
+            if gen == self._agent_gen.get(key, 0):
+                impl = await self._parent_kernel(host)
+                if not impl: return res
+                args = dict(cwd=cwd) if cwd and s.local else {}
+                r = await s.call('create', kernel=impl, **args)
+                if r.get('isError'): return jresp(msg['id'], r)
+                self._agent_gen[key] = gen + 1
+                opened = [dict(type='text', text=AGENT_KERNEL), *r['content']]
+                if not self.quiet: opened.append(dict(type='text', text=_DOCS_HINT))
+        _, res = await self._send(key, msg)
+        if opened and res and (result := res.get('result')) and not result.get('isError'):
+            result['content'] = _stack(opened + result['content'])
+        return res
 
     async def _dispatch_call(self, id, msg):
         args = msg['params'].setdefault('arguments', {})
         agent = args.pop('agent', None) or None
         tool = msg['params']['name']
         if tool == 'docs':
-            args.pop('cwd', None)
-            return jresp(id, dict(content=self._cap_text([dict(type='text', text=f'𝍁{read_docs(self.cfgdir)}𝍁')], agent)))
-        if tool == 'exec' and (m := _CONT_RE.match(args.get('code', '').strip())): return jresp(id, self._cont(agent, m.group(1)))
-        fired = scan(args.get('code', '')) if tool == 'exec' else []
-        if blocks := [r.note for r in fired if r.block]:
-            return jresp(id, dict(isError=True, content=[dict(type='text', text=' '.join(blocks) + ' (If the block seems wrong here, tell your user.)')]))
+            block = dict(type='text', text=f'𝍁{read_docs(self.cfgdir)}𝍁')
+            return jresp(id, dict(content=self._cap_text([block], agent)))
+        note = ''
+        cwd = None
+        if tool == 'exec':
+            code = args.get('code', '')
+            if m := _CONT_RE.match(code.strip()): return jresp(id, self._cont(agent, m[1]))
+            fired = scan(code)
+            if blocks := [r.note for r in fired if r.block]:
+                return jresp(id, dict(isError=True, content=[dict(type='text', text=' '.join(blocks) + ' (If the block seems wrong here, tell your user.)')]))
+            if not self.quiet: note = ''.join(f'<note>\n{r.note}\n</note>\n' for r in fired)
+            cwd = args.pop('cwd', None)
         host = args.pop('host', '') or ''
-        h = host if tool in HOSTED else self.cur.setdefault(agent, self.cur.get(None, ''))
-        cwd = args.pop('cwd', None) if tool == 'exec' else None
-        gen = self._agent_gen.get((h, agent), 0) if agent is not None else 0
-        try:
-            s, res = await self._send(h, agent, msg)
-            if agent is not None and tool == 'exec' and _is_no_current(res):
-                opened = await self._ensure_agent_kernel(h, agent, s, cwd if s.local else None, gen)
-                if isinstance(opened, dict): res = jresp(id, opened)
-                elif opened is not None:
-                    _, res = await self._send(h, agent, msg)
-                    if opened and res and 'result' in res and not res['result'].get('isError'):
-                        res['result']['content'] = _stack(opened + res['result']['content'])
+        if tool not in HOSTED: host = self.cur.setdefault(agent, self.cur.get(None, ''))
+        try: res = await self._forward((host, agent), msg, cwd)
         finally: self.inflight.pop(id, None)
-        if res and 'result' in res:
-            if not res['result'].get('isError'):
-                if tool in ('use_kernel', 'create'): self.cur[agent] = h
-                if agent is None and tool in ('create', 'use_kernel', 'delete_kernel'):
-                    if tool == 'create' and (k := args.get('kernel')): self._main_kernel[h] = k
-                    else: self._main_kernel.pop(h, None)
-            content = _cap_images(res['result']['content'])
-            if tool == 'create' and not res['result'].get('isError') and not self.quiet:
-                content = _stack(content + [dict(type='text', text=_DOCS_HINT)])
-            note = ''.join(f'<note>\n{r.note}\n</note>\n' for r in fired) if fired and not self.quiet else ''
-            res['result']['content'] = self._cap_text(content, agent, note=note)
+        if not res or 'result' not in res: return res
+        result = res['result']
+        content = _cap_images(result['content'])
+        if not result.get('isError') and tool in ('use_kernel', 'create'):
+            self.cur[agent] = host
+            if tool == 'create' and not self.quiet: content = _stack(content + [dict(type='text', text=_DOCS_HINT)])
+        result['content'] = self._cap_text(content, agent, note)
         return res
 
     async def dispatch(
@@ -298,7 +285,6 @@ class Router:
             with suppress(asyncio.CancelledError): await self._reaper
         sessions = list(self.sessions.values())
         self.sessions.clear()
-        self._main_kernel.clear()
         try: results = await asyncio.gather(*(s.aclose() for s in sessions), return_exceptions=True)
         finally:
             if self.child:

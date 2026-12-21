@@ -125,25 +125,23 @@ RULES.append(Rule('hashcalc', 'exhash addresses come only from a fresh lnhashvie
 
 
 def _cmds(c):
-    "Top-level command-tuple nodes of an exhash/file_exhash/cell_exhash call."
-    if _callee(c) == 'exhash':
-        a = c.args[1] if len(c.args) > 1 else None
-        return a.elts if isinstance(a, (ast.List, ast.Tuple)) and any(isinstance(e, ast.Tuple) for e in a.elts) else []
-    return c.args[2 if _callee(c) == 'cell_exhash' else 1:]
+    "Top-level command nodes, including file_exhash with qualified paths and no default file."
+    name, args = _callee(c), c.args
+    if name == 'exhash' and len(args)>1 and isinstance(args[1], (ast.List, ast.Tuple)): return args[1].elts
+    if name == 'cell_exhash': return args[2:]
+    if name == 'file_exhash': return args if args and isinstance(args[0], ast.Tuple) else args[1:]
+    return []
 
 
 def _tuple_payload(tree, src):
-    "A lone constant a/i/c payload that is long or contains quotes/backslashes belongs in a %%exhash cell; multi-command calls are exempt, since the one-command magic can't express them atomically."
+    "Multiple commands need one atomic call. Only suggest the magic for a single literal payload."
     for c in _calls(tree):
-        if _callee(c) not in ('exhash', 'file_exhash', 'cell_exhash'): continue
         cmds = _cmds(c)
-        if len(cmds) != 1 or not isinstance(cmds[0], ast.Tuple): continue
-        n = cmds[0]
-        if len(n.elts) < 3: continue
-        cmd, payload = n.elts[1], n.elts[2]
-        if not (isinstance(cmd, ast.Constant) and cmd.value in ('a', 'i', 'c')): continue
+        if len(cmds)!=1 or not isinstance(cmds[0], ast.Tuple) or len(cmds[0].elts)<3: continue
+        op, payload = cmds[0].elts[1:3]
+        if not (isinstance(op, ast.Constant) and op.value in ('a', 'i', 'c')): continue
         if not (isinstance(payload, ast.Constant) and isinstance(payload.value, str)): continue
-        if len(payload.value) > 20 or any(ch in payload.value for ch in '\'"\\'): return True
+        if len(payload.value)>20 or any(ch in payload.value for ch in '\'"\\'): return True
 
 
 RULES.append(Rule('tuple_payload', 'Apply a/i/c text with the %%exhash magic: it needs no quoting or escaping.', _tuple_payload))

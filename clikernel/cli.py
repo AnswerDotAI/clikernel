@@ -10,7 +10,7 @@ Running without `--kernel` creates a Python kernel and stops it on `exit`/`quit`
 import asyncio, secrets, signal, string, sys, termios, threading, traceback, tty
 
 from fastcore.script import call_parse
-from .core import Gateway, default_gateway, is_uds, resolve, session_defaults
+from .mcp import Router
 
 __all__ = ['main', 'serve_stream']
 
@@ -99,12 +99,7 @@ def main(
     loop = asyncio.new_event_loop()
     threading.Thread(target=loop.run_forever, daemon=True).start()
     def run(coro): return asyncio.run_coroutine_threadsafe(coro, loop).result()
-    async def _open():
-        if not host: return await default_gateway()
-        url, token, verify = resolve(host)
-        return await Gateway(url, token, verify).initialize(session_defaults(local=is_uds(url))), None
-    g, child = run(_open())
-    info = run(g.text('use_kernel', kernel=kernel) if kernel else g.text('create', kernel='py'))
+    router = Router()
     stop = False
     def execute(code):
         nonlocal stop
@@ -115,13 +110,13 @@ def main(
         while True:
             try: return fut.result()
             except KeyboardInterrupt: asyncio.run_coroutine_threadsafe(g.call('interrupt'), loop)
-    try: serve_stream(execute, info=info, should_exit=lambda: stop)
+    try:
+        g = run(router.session(host))
+        info = run(g.text('use_kernel', kernel=kernel) if kernel else g.text('create', kernel='py'))
+        serve_stream(execute, info=info, should_exit=lambda: stop)
     finally:
-        try: run(g.aclose())
-        finally:
-            try:
-                if child: child.stop()
-            finally: loop.call_soon_threadsafe(loop.stop)
+        try: run(router.aclose())
+        finally: loop.call_soon_threadsafe(loop.stop)
 
 
 def serve_stream(
