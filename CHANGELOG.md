@@ -2,6 +2,13 @@
 
 <!-- do not remove -->
 
+## 0.2.30
+
+### Bug Fixes
+
+- Prevent subagent errors from rerunning code and negotiate supported MCP versions ([#84](https://github.com/AnswerDotAI/clikernel/pull/84)), thanks to [@jph00](https://github.com/jph00)
+
+
 ## 0.2.29
 
 ### New Features
