@@ -14,7 +14,7 @@ import asyncio, httpx, json, re, signal, sys, tempfile, time
 
 from fastcore.basics import first
 from fastcore.script import call_parse, store_true
-from mcpmini.core import jerr, jresp, serve_stdio
+from mcpmini.core import MCPServer, jerr, jresp, serve_stdio
 from .core import Gateway, default_gateway, is_uds, read_docs, resolve, session_defaults, _identity
 from .rules import scan
 
@@ -76,11 +76,6 @@ def _stack(blocks):
     return out
 
 
-def _is_no_current(res):
-    r = res.get('result') if res else None
-    return bool(r and r.get('isError') and 'no current kernel' in ''.join(b.get('text', '') for b in r.get('content', [])))
-
-
 class Router:
     "Route stdio MCP JSON-RPC messages to `jupygate` with one session per `(host, agent)` and per-caller host state."
     def __init__(
@@ -94,7 +89,8 @@ class Router:
         self.cfgdir, self.quiet, self.maxout, self.url, self.agent_idle = cfgdir, quiet, maxout, url, agent_idle
         self.sessions, self.cur, self.inflight, self.child = {}, {}, {}, None
         self._tmpdir, self._out_seq, self._conts, self._last = None, 0, {}, {}
-        self._locks, self._agent_gen, self._last_used, self._reaper = defaultdict(asyncio.Lock), {}, {}, None
+        self._locks, self._last_used, self._reaper = defaultdict(asyncio.Lock), {}, None
+        self._local = MCPServer(**_identity())
 
     async def session(
         self,
@@ -193,31 +189,28 @@ class Router:
             finally:
                 if key[1] is not None and key in self.sessions: self._last_used[key] = time.monotonic()
 
-    async def _parent_kernel(self, host):
-        key = host, None
+    async def _current_kernel(self, key):
         if not (s := self.sessions.get(key)): return
         try: r = await s.call('list_kernels')
         except httpx.HTTPStatusError as e:
             if e.response.status_code != 404: raise
             if self.sessions.get(key) is s: self.sessions.pop(key)
             return
-        if r.get('isError'): return
         return r['_meta']['current_kernel']
 
     async def _forward(self, key, msg, cwd):
         host, agent = key
-        gen = self._agent_gen.get(key, 0)
         s, res = await self._send(key, msg)
-        if agent is None or msg['params']['name'] != 'exec' or not _is_no_current(res): return res
+        if agent is None or msg['params']['name'] != 'exec' or not res: return res
+        if not res.get('result', {}).get('_meta', {}).get('no_current_kernel'): return res
         opened = []
         async with self._locks[key]:
-            if gen == self._agent_gen.get(key, 0):
-                impl = await self._parent_kernel(host)
+            if not await self._current_kernel(key):
+                impl = await self._current_kernel((host, None))
                 if not impl: return res
                 args = dict(cwd=cwd) if cwd and s.local else {}
                 r = await s.call('create', kernel=impl, **args)
                 if r.get('isError'): return jresp(msg['id'], r)
-                self._agent_gen[key] = gen + 1
                 opened = [dict(type='text', text=AGENT_KERNEL), *r['content']]
                 if not self.quiet: opened.append(dict(type='text', text=_DOCS_HINT))
         _, res = await self._send(key, msg)
@@ -258,23 +251,19 @@ class Router:
     async def dispatch(
         self,
         msg:dict,       # Incoming MCP JSON-RPC request or notification dict
-        requester=None, # Unused callback slot for `mcpmini.core.serve_stdio`
+        requester=None, # Callback supplied by `mcpmini.core.serve_stdio`
     ) -> dict|None:     # JSON-RPC response dict, or `None` for notifications
         "Answer `initialize`, `ping`, and `tools/list` locally and forward `tools/call` to gateways."
         method, id = msg.get('method'), msg.get('id')
         try:
-            if method == 'initialize':
-                info = (await self.session()).info
-                return jresp(id, dict(protocolVersion=msg['params'].get('protocolVersion', '2025-06-18'), capabilities=dict(tools={}),
-                    serverInfo=_identity(), instructions=info.get('instructions')))
             if id is None:
                 if method == 'notifications/cancelled' and (s := self.inflight.get(msg['params'].get('requestId'))) is not None:
                     await s.tr.send(msg)
                 return None
-            if method == 'ping': return jresp(id, {})
             if method == 'tools/list': return jresp(id, dict(tools=await self.tools()))
             if method == 'tools/call': return await self._dispatch_call(id, msg)
-            return jerr(id, -32601, f'method not found: {method}')
+            if method == 'initialize': self._local.instructions = (await self.session()).info.get('instructions')
+            return await self._local.dispatch(msg, requester)
         except Exception as e: return None if id is None else jerr(id, -32603, str(e))
 
     async def aclose(self) -> None:
