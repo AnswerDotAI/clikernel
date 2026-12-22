@@ -20,7 +20,7 @@ import ast, httpx, os
 from fastcore.xdg import xdg_config_home
 from fastcore.net import norm_uds_url, split_uds_url
 from jupyasyncclient import start_gateway
-from mcpmini.core import HTTPTransport, jreq
+from mcpmini.core import HTTPTransport, PROTO_VERSIONS, jreq
 from . import skill
 
 __all__ = ['Gateway', 'default_gateway', 'resolve', 'gateways', 'cfg_dir', 'read_docs', 'boot_calls', 'startup_src', 'session_defaults', 'is_uds', 'DEFAULT_URL']
@@ -60,7 +60,7 @@ class Gateway:
         "Open the MCP session with `defaults` in the `jupygate` extension and send `notifications/initialized`."
         await self.tr.start()
         try:
-            self.info = await self.rpc('initialize', protocolVersion='2025-11-25', capabilities={},
+            self.info = await self.rpc('initialize', protocolVersion=PROTO_VERSIONS[0], capabilities={},
                 clientInfo=_identity(), jupygate=defaults or {})
             if defaults and not self.info.get('jupygate'):
                 raise RuntimeError(f'gateway at {self.url} did not acknowledge jupygate session defaults; upgrade the gateway')

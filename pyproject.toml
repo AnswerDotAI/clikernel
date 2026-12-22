@@ -18,7 +18,7 @@ dependencies = [
   "fastcore>=2.3.21",
   "jupyasyncclient>=0.2.32",
   "mcpmini>=0.0.6",
-  "jupygate>=0.1.17",
+  "jupygate>=0.1.18",
   "ipymini>=0.1.34",
   "httpx",
   "ipycore>=0.1.1",

@@ -221,6 +221,8 @@ def test_router_and_stream_cli():
 
                 init = await router.dispatch(jreq('initialize', 1, protocolVersion='2025-11-25', capabilities={}, clientInfo=dict(name='t', version='0')))
                 assert init['result']['serverInfo']['name'] == 'clikernel' and init['result']['protocolVersion'] == '2025-11-25'
+                old = await router.dispatch(jreq('initialize', 'old', protocolVersion='2024-11-05'))
+                assert old['result']['protocolVersion'] == init['result']['protocolVersion']
 
                 created = await text('create', kernel='py')
                 assert 'ready' in created and 'docs()' in created
