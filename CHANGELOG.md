@@ -2,6 +2,13 @@
 
 <!-- do not remove -->
 
+## 0.2.31
+
+### New Features
+
+- Display pandas DataFrames as compact CSV in Python kernels ([#85](https://github.com/AnswerDotAI/clikernel/pull/85)), thanks to [@jph00](https://github.com/jph00)
+
+
 ## 0.2.30
 
 ### Bug Fixes
