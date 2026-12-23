@@ -1,4 +1,5 @@
 import asyncio, os, re, shutil, tempfile
+from importlib.util import find_spec
 from io import StringIO
 from itertools import count
 from pathlib import Path
@@ -145,6 +146,15 @@ def test_config_and_gateway():
                     assert re.findall(r'\d+', out) == ['42', '43']
                     assert await gw.text('exec', code="import os; os.environ['CLIK_DEMO']") == 'via-defaults'
                     assert await gw.text('exec', code='%%bash\necho hi') == 'hi\n'
+                    if find_spec('pandas'):
+                        out = await gw.text('exec', code="import pandas as pd\npd.DataFrame(dict(a=range(1000), b='x'*60))")
+                        assert out.startswith(f"a,b\n0,{'x'*50}…\n") and '\n…990 rows elided…\n995,' in out
+                        out = await gw.text('exec', code="pd.DataFrame([['', None]*11])")
+                        assert out.startswith('…2 columns elided after the first 10…\n') and '\n,NaN,' in out
+                        out = await gw.text('exec', code="df = pd.DataFrame(dict(a=[3,4,5]))\ndf.rename_axis('row')")
+                        assert out.startswith('row,a\n0,3\n')
+                        out = await gw.text('exec', code="pd.options.display.max_rows = pd.options.display.max_columns = 1\ndf.index = range(7,10)\ndf.assign(b=0)")
+                        assert ',a\n7,3\n' in out and '2 rows elided' in out and '8,4' not in out
                     doc_out = await gw.text('exec', code='from pyskills.core import doc\ndoc(doc)')
                     assert doc_out.startswith('𝍁') and doc_out.endswith('𝍁')
                     assert not (await gw.text('exec', code="print('plain')")).startswith('𝍁')
