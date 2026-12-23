@@ -218,21 +218,21 @@ class Router:
             result['content'] = _stack(opened + result['content'])
         return res
 
-    async def _dispatch_call(self, id, msg):
-        args = msg['params'].setdefault('arguments', {})
+    async def _dispatch_call(self, msg):
+        id, params = msg['id'], msg['params']
+        tool, args = params['name'], params.setdefault('arguments', {})
         agent = args.pop('agent', None) or None
-        tool = msg['params']['name']
         if tool == 'docs':
             block = dict(type='text', text=f'𝍁{read_docs(self.cfgdir)}𝍁')
             return jresp(id, dict(content=self._cap_text([block], agent)))
-        note = ''
-        cwd = None
+        note, cwd = '', None
         if tool == 'exec':
             code = args.get('code', '')
             if m := _CONT_RE.match(code.strip()): return jresp(id, self._cont(agent, m[1]))
             fired = scan(code)
             if blocks := [r.note for r in fired if r.block]:
-                return jresp(id, dict(isError=True, content=[dict(type='text', text=' '.join(blocks) + ' (If the block seems wrong here, tell your user.)')]))
+                text = ' '.join(blocks) + ' (If the block seems wrong here, tell your user.)'
+                return jresp(id, dict(isError=True, content=[dict(type='text', text=text)]))
             if not self.quiet: note = ''.join(f'<note>\n{r.note}\n</note>\n' for r in fired)
             cwd = args.pop('cwd', None)
         host = args.pop('host', '') or ''
@@ -261,7 +261,7 @@ class Router:
                     await s.tr.send(msg)
                 return None
             if method == 'tools/list': return jresp(id, dict(tools=await self.tools()))
-            if method == 'tools/call': return await self._dispatch_call(id, msg)
+            if method == 'tools/call': return await self._dispatch_call(msg)
             if method == 'initialize': self._local.instructions = (await self.session()).info.get('instructions')
             return await self._local.dispatch(msg, requester)
         except Exception as e: return None if id is None else jerr(id, -32603, str(e))
