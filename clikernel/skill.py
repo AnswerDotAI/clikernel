@@ -13,6 +13,7 @@ r"""Use `clikernel` MCP as the default persistent Python workspace for file/note
 
 - magics work, `%%bash` too; `%cd` (expands `~`), not `os.chdir`
 - startup: `ast_node_interactivity='all'` (top-level expressions display bare, loops/blocks silent in `ipymini`, startup can override; not `print()` or separator headers), `init_journal()`, installed standard toolkit, then optional `~/.config/clikernel/startup.py`
+- DataFrame: displays as CSV
 - state: imports, helpers, root/path vars persist; paths relative to cwd, `~`, or saved vars (no repeated full paths); `NameError` for own name: restarted or attached, redo setup
 - after `ship-export` or module edit: `importlib.reload`, re-import held names (`from x import y` keeps old object); `@patch` refreshes; restart only if held instance's class changed
 - loaded behavior: call it, never `inspect.getsource`    /reads disk
