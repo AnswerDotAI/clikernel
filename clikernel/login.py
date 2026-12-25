@@ -30,17 +30,14 @@ def main(
 ) -> None:
     "Open a browser sign-in flow for Solveit and save the `_solveit` session cookie to `output`."
     output = output.expanduser() if output else xdg_config_home()/'solveit'/'session'
-    paircode = secrets.token_urlsafe(32)
+    data = {'paircode': secrets.token_urlsafe(32)}
     with httpx.Client(base_url=server.rstrip('/'), headers={'Accept': 'application/json'}) as client:
-        r = client.post('/cli_login', data={'paircode': paircode})
-        r.raise_for_status()
-        print(f'Finish signing in at {r.text}')
-        webbrowser.open(r.text)
         deadline = time.monotonic() + 600
+        url = client.post('/cli_login', data=data).raise_for_status().text
+        print(f'Finish signing in at {url}')
+        webbrowser.open(url)
         while time.monotonic() < deadline:
-            r = client.post('/cli_token', data={'paircode': paircode})
-            r.raise_for_status()
-            if r.text: break
+            if client.post('/cli_token', data=data).raise_for_status().status_code != 204: break
             time.sleep(1)
         else: raise TimeoutError('Solveit login expired; run solveit-login again')
         token = client.cookies.get('_solveit')
