@@ -2,6 +2,13 @@
 
 <!-- do not remove -->
 
+## 0.2.32
+
+### New Features
+
+- Add one-shot ck CLI over resident jupygate gateways ([#86](https://github.com/AnswerDotAI/clikernel/pull/86)), thanks to [@jph00](https://github.com/jph00)
+
+
 ## 0.2.31
 
 ### New Features
