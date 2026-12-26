@@ -46,6 +46,10 @@ The router can't see which kernel will run a cell. So a rule may only match Pyth
 
 The stream CLI talks to gateways directly, so its cells get no rule checks.
 
+## One-shot CLI (`ck`)
+
+`clikernel/cmd.py` exposes `ck` via `warmpy.warm_parse` so shell invocations avoid cold-import overhead while staying concurrent across parallel agents. `ck` talks directly to `Gateway` and shares the cell-rule (`_check_cell`) and output-paging (`_cap_text`, `_cont_page`) helpers with `Router`, keeping `Router` dedicated to long-lived stdio MCP sessions. Per-agent session handles and `%cont` continuation state live in one JSON file under `$XDG_CACHE_HOME/clikernel/` (written via `fastcore.xtras.atomic_save(private=True)`), with uniquely named overflow and image files (`out_<hex>.txt`, `img_<hex>.*`) and a per-agent `fcntl.flock` held only around cold session creation and state merges (never while a cell runs). `jupygate` culls abandoned `autoclose` kernels via `cull_idle` in `params.jupygate`, while `ck close` sends `DELETE /mcp` and removes the agent cache.
+
 ## Output capping
 
 MCP hosts enforce different response limits. Antigravity spills MCP replies above 10,240 UTF-8 bytes to disk with no inline preview, and its tool wrapper truncates replies when text plus its 78-byte timestamp header exceeds 10,240 bytes. Capping text in `Router` lets each host pass a matching `--maxout` byte budget (default 40,000; `0` disables capping) without changing jupygate or adding an MCP tool.

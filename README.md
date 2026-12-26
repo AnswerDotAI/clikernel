@@ -1,6 +1,6 @@
 # clikernel
 
-`clikernel` gives LLM agents persistent kernel sessions over MCP or a plain stream protocol. Imports, variables, and results remain available between calls. Agents can create kernels or attach to existing ones, including a user’s live solveit kernel.
+`clikernel` gives LLM agents persistent kernel sessions over MCP, a one-shot CLI (`ck`), or a plain stream protocol. Imports, variables, and results remain available between calls. Agents can create kernels or attach to existing ones, including a user’s live solveit kernel.
 
 [jupygate](https://github.com/AnswerDotAI/jupygate) hosts the kernels. Clikernel routes requests to local or named remote gateways and supplies startup code to Python kernels.
 
@@ -60,6 +60,23 @@ token_file = "~/.config/solveit/session"
 ```
 
 Run `solveit-login` to sign in through your browser and save that session file with mode `0600`. Restart the client after signing in again. Use the instance URL from your browser with `/rusty` appended. For other gateways, choose one of `token`, `token_env` or `token_file`; `verify = false` accepts a self-signed certificate. See [Solveit login](https://AnswerDotAI.github.io/clikernel/docs/api/login.html) for login options.
+
+## One-shot CLI (`ck`)
+
+`ck` runs commands against persistent kernels on a resident `jupygate` gateway without MCP. It uses [warmpy](https://github.com/AnswerDotAI/warmpy) to keep imports loaded across shell invocations and reuses the same cell rules, startup defaults, `docs`, and `%cont` paging as `clikernel-mcp`.
+
+``` sh
+ck create                    # create a Python kernel on the local gateway
+ck exec "x = 21; x * 2"      # run code (auto-creates a Python kernel if none is current)
+ck <<'EOF'                   # bare `ck` defaults to `exec` reading stdin
+x + 1
+EOF
+ck docs                      # print clikernel and extra-docs wrapped in 𝍁…𝍁
+ck list                      # list gateway kernels (also: use, restart, interrupt, delete)
+ck close                     # terminate this agent's gateway sessions and autoclose kernels
+```
+
+`ck` requires a resident gateway (`jupygate` or `jupygate service install`) and exits with an error if none is listening. Per-agent session IDs and `%cont` continuation state are stored under `$XDG_CACHE_HOME/clikernel/`, keyed by `--agent` (defaulting to `CLIKERNEL_AGENT`, `ANTIGRAVITY_CONVERSATION_ID`, `CLAUDE_CODE_SESSION_ID`, `CODEX_THREAD_ID`, or `default`). `jupygate` culls idle `autoclose` kernels after `--cull-idle` seconds (default `1800`; pass `--no-autoclose` on `create` to keep a kernel). Under Antigravity (`ANTIGRAVITY_CONVERSATION_ID` set), `--maxout` defaults to `9500` bytes unless `--maxout` or `CLIKERNEL_MAXOUT` is set. Image outputs are saved under the agent cache directory and printed as `[<mime> image saved: <path>]`. Pass `--warmpy-stop` to stop the background warmpy worker or `--warmpy-once` (`WARMPY=0`) to run in-process.
 
 ## The stream protocol
 

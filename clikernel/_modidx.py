@@ -8,6 +8,8 @@ d = { 'settings': { 'branch': 'main',
   'syms': { 'clikernel.core': { 'clikernel.core': ('api/core.html', 'clikernel/core.py'),
                                 'clikernel.core.is_uds': ('api/core.html#is_uds', 'clikernel/core.py'),
                                 'clikernel.core.Gateway': ('api/core.html#gateway', 'clikernel/core.py'),
+                                'clikernel.core.Gateway.attach': ('api/core.html#gateway.attach', 'clikernel/core.py'),
+                                'clikernel.core.Gateway.cancel': ('api/core.html#gateway.cancel', 'clikernel/core.py'),
                                 'clikernel.core.Gateway.rpc': ('api/core.html#gateway.rpc', 'clikernel/core.py'),
                                 'clikernel.core.Gateway.initialize': ('api/core.html#gateway.initialize', 'clikernel/core.py'),
                                 'clikernel.core.Gateway.tools': ('api/core.html#gateway.tools', 'clikernel/core.py'),
@@ -38,6 +40,9 @@ d = { 'settings': { 'branch': 'main',
                                  'clikernel.rules.Rule': ('api/rules.html#rule', 'clikernel/rules.py'),
                                  'clikernel.rules.scan': ('api/rules.html#scan', 'clikernel/rules.py')},
             'clikernel.login': { 'clikernel.login': ('api/login.html', 'clikernel/login.py'),
-                                 'clikernel.login.main': ('api/login.html#main', 'clikernel/login.py')}}}
+                                 'clikernel.login.main': ('api/login.html#main', 'clikernel/login.py')},
+            'clikernel.cmd': { 'clikernel.cmd': ('api/cmd.html', 'clikernel/cmd.py'),
+                               'clikernel.cmd.Cmd': ('api/cmd.html#cmd', 'clikernel/cmd.py'),
+                               'clikernel.cmd.main': ('api/cmd.html#main', 'clikernel/cmd.py')}}}
 
-docs = {'API': ['clikernel.core', 'clikernel.mcp', 'clikernel.cli', 'clikernel.rules', 'clikernel.login']}
+docs = {'API': ['clikernel.core', 'clikernel.mcp', 'clikernel.cli', 'clikernel.rules', 'clikernel.login', 'clikernel.cmd']}
