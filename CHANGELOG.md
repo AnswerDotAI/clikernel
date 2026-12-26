@@ -2,6 +2,13 @@
 
 <!-- do not remove -->
 
+## 0.2.33
+
+### Bug Fixes
+
+- Recover expired gateway sessions and protect saved sessions on close ([#87](https://github.com/AnswerDotAI/clikernel/pull/87)), thanks to [@jph00](https://github.com/jph00)
+
+
 ## 0.2.32
 
 ### New Features
