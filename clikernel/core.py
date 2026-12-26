@@ -98,6 +98,10 @@ class Gateway:
         "Call MCP tool `name` and return its complete result dict, including non-text blocks."
         return await self.rpc('tools/call', name=name, arguments=args)
 
+    async def current_kernel(self):
+        "Return the current kernel implementation, or None if no kernel is selected."
+        return (await self.call('list_kernels'))['_meta']['current_kernel']
+
     async def text(
         self,
         name:str, # MCP tool name

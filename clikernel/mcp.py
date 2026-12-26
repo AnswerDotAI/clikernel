@@ -76,6 +76,12 @@ def _stack(blocks):
     return out
 
 
+def _created(content, quiet, *, auto=False):
+    if not quiet: content = [*content, dict(type='text', text=_DOCS_HINT)]
+    if auto: return [dict(type='text', text=AGENT_KERNEL), *content]
+    return content if quiet else _stack(content)
+
+
 def _check_cell(code, quiet):
     fired = scan(code)
     if blocks := [r.note for r in fired if r.block]: return ' '.join(blocks) + ' (If the block seems wrong here, tell your user.)', ''
@@ -144,16 +150,18 @@ class Router:
         key = host, agent
         async with self._locks[key]:
             if key in self.sessions: return self.sessions[key]
-            if not host and agent is None: s, self.child = await default_gateway(self.cfgdir, self.quiet, url=self.url)
+            if not host and agent is None:
+                if self.child and self.child.proc.poll() is None:
+                    s = await Gateway(self.child.url).initialize(session_defaults(self.cfgdir, self.quiet))
+                else: s, self.child = await default_gateway(self.cfgdir, self.quiet, url=self.url)
             else:
                 if host:
-                    url, token, verify = resolve(host, self.cfgdir)
-                    local = is_uds(url)
+                    s = Gateway(*resolve(host, self.cfgdir))
+                    local = is_uds(s.url)
                 else:
                     parent = await self.session()
-                    url, token, verify, local = parent.url, parent.token, parent.verify, parent.local
-                d = session_defaults(self.cfgdir, self.quiet, local=local, agent=agent)
-                s = await Gateway(url, token, verify).initialize(d)
+                    s, local = Gateway(parent.url, parent.token, parent.verify), parent.local
+                await s.initialize(session_defaults(self.cfgdir, self.quiet, local=local, agent=agent))
             self.sessions[key] = s
             if agent is not None:
                 self._last_used[key] = time.monotonic()
@@ -175,7 +183,7 @@ class Router:
 
     async def tools(self) -> list[dict]:
         "Return local gateway tools with `host` added to `HOSTED` tools, `create.kernel` enum unconstrained, and the local `docs` tool."
-        ts = await (await self.session()).tools()
+        _, ts = await self._send(('', None))
         for t in ts:
             props = t['inputSchema'].setdefault('properties', {})
             if t['name'] in HOSTED: props['host'] = dict(HOST_PARAM)
@@ -196,26 +204,31 @@ class Router:
 
     def _cont(self, agent, oid=None): return _cont_page(self._pages[agent], self.maxout, oid)
 
-    async def _send(self, key, msg):
+    async def _discard(self, key, s):
+        if self.sessions.get(key) is s: del self.sessions[key]
+        with suppress(Exception): await s.tr.aclose()
+
+    async def _send(self, key, msg=None):
         for retry in (False, True):
-            s = self.inflight[msg['id']] = await self.session(*key)
-            if not s.local: msg['params']['arguments'].pop('cwd', None)
-            try: return s, await s.tr.send(msg)
+            s = await self.session(*key)
+            try:
+                if msg is None: return s, await s.tools()
+                self.inflight[msg['id']] = s
+                if not s.local: msg['params']['arguments'].pop('cwd', None)
+                return s, await s.tr.send(msg)
             except httpx.HTTPStatusError as e:
-                if e.response.status_code != 404 or retry: raise
-                if self.sessions.get(key) is s: self.sessions.pop(key)
-                with suppress(Exception): await s.tr.aclose()
+                if e.response.status_code != 404: raise
+                await self._discard(key, s)
+                if retry: raise
             finally:
                 if key[1] is not None and key in self.sessions: self._last_used[key] = time.monotonic()
 
     async def _current_kernel(self, key):
         if not (s := self.sessions.get(key)): return
-        try: r = await s.call('list_kernels')
+        try: return await s.current_kernel()
         except httpx.HTTPStatusError as e:
             if e.response.status_code != 404: raise
-            if self.sessions.get(key) is s: self.sessions.pop(key)
-            return
-        return r['_meta']['current_kernel']
+            await self._discard(key, s)
 
     async def _forward(self, key, msg, cwd):
         host, agent = key
@@ -226,12 +239,11 @@ class Router:
         async with self._locks[key]:
             if not await self._current_kernel(key):
                 impl = await self._current_kernel((host, None))
-                if not impl: return res
+                if not impl or self.sessions.get(key) is not s: return res
                 args = dict(cwd=cwd) if cwd and s.local else {}
                 r = await s.call('create', kernel=impl, **args)
                 if r.get('isError'): return jresp(msg['id'], r)
-                opened = [dict(type='text', text=AGENT_KERNEL), *r['content']]
-                if not self.quiet: opened.append(dict(type='text', text=_DOCS_HINT))
+                opened = _created(r['content'], self.quiet, auto=True)
         _, res = await self._send(key, msg)
         if opened and res and (result := res.get('result')) and not result.get('isError'):
             result['content'] = _stack(opened + result['content'])
@@ -260,7 +272,7 @@ class Router:
         content = _cap_images(result['content'])
         if not result.get('isError') and tool in ('use_kernel', 'create'):
             self.cur[agent] = host
-            if tool == 'create' and not self.quiet: content = _stack(content + [dict(type='text', text=_DOCS_HINT)])
+            if tool == 'create': content = _created(content, self.quiet)
         result['content'] = self._cap_text(content, agent, note)
         return res
 

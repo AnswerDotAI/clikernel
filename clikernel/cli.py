@@ -60,7 +60,7 @@ def _response(line, stdin, delim, execute):
 
 
 def _write_response(delim, body=None):
-    if body: print(body, end='' if body.endswith('\n') else '\n', flush=True)
+    if body: print(body, end='' if body.endswith('\n') else '\n')
     print(delim, flush=True)
 
 
