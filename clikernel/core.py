@@ -15,7 +15,7 @@ from contextlib import suppress
 from importlib.metadata import version
 from importlib.resources import files
 from pathlib import Path
-import ast, httpx, os
+import ast, httpx, os, secrets
 
 from fastcore.xdg import xdg_config_home
 from fastcore.net import norm_uds_url, split_uds_url
@@ -38,9 +38,23 @@ class Gateway:
         url:str,          # Gateway base URL (e.g. `'http://127.0.0.1:8787'`)
         token:str=None,   # Optional bearer auth token
         verify:bool=True, # Verify TLS certificates
+        sess:str=None,    # Optional existing `Mcp-Session-Id` to reattach to
+        proto:str=None,   # Optional negotiated `MCP-Protocol-Version` for `sess`
     ):
-        self.url, self.token, self.verify, self._id, self.local = url, token, verify, 0, False
+        self.url, self.token, self.verify, self._id, self.local = url, token, verify, secrets.randbits(48) if sess else 0, False
         self.tr = HTTPTransport(f"{norm_uds_url(url).rstrip('/')}/mcp", token=token, verify=verify, timeout=httpx.Timeout(None, connect=10))
+        if sess: self.tr.sess = sess
+        if proto: self.tr.proto = proto
+
+    async def attach(self) -> "Gateway":
+        "Start the HTTP transport on an existing `Mcp-Session-Id` without re-initializing."
+        await self.tr.start()
+        return self
+
+    async def cancel(self, req_id=None) -> None:
+        "Send `notifications/cancelled` for `req_id` (default: latest request)."
+        with suppress(Exception):
+            await self.tr.send(jreq('notifications/cancelled', requestId=self._id if req_id is None else req_id, reason='client cancelled'))
 
     async def rpc(
         self,
@@ -196,9 +210,13 @@ def session_defaults(
     cfgdir:str|Path=None, # Config directory for `startup_src` (default `cfg_dir()`)
     quiet:bool=False,     # Suppress startup output in gateway replies
     local:bool=True,      # Include local `cwd` and `os.environ` (set `False` for remote gateways)
+    agent:str=None,       # Optional subagent/CLI identifier passed as `JUPYGATE_AGENT`
+    cull_idle:float=None, # Optional idle seconds before gateway culls `autoclose` kernels
 ) -> dict:                # `jupygate` initialization defaults dict
-    "Build `jupygate` session defaults: `startup`, `quiet`, plus `cwd`/`env` when `local=True` or harness session ids when remote."
+    "Build `jupygate` session defaults: `startup`, `quiet`, optional `cull_idle`, plus `cwd`/`env` when `local=True` or harness session ids when remote."
     d = dict(startup=startup_src(cfgdir), quiet=quiet)
+    if cull_idle: d['cull_idle'] = cull_idle
     if local: d.update(cwd=os.getcwd(), env=dict(os.environ))
     elif env := {k: v for k in ('CLAUDE_CODE_SESSION_ID', 'CODEX_THREAD_ID') if (v := os.environ.get(k))}: d['env'] = env
+    if agent is not None: d.setdefault('env', {})['JUPYGATE_AGENT'] = agent
     return d

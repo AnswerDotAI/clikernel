@@ -1,4 +1,4 @@
-import asyncio, os, re, shutil, tempfile
+import asyncio, json, os, re, shutil, subprocess, sys, tempfile
 from importlib.util import find_spec
 from io import StringIO
 from itertools import count
@@ -326,6 +326,7 @@ raise ValueError('stop here')""")
                 assert router.child is None and not tmpdir.exists()
                 assert httpx.get(f'{g.url}/api/kernels').json() == [] and httpx.get(f'{g2.url}/api/kernels').json() == []
                 await _stream_cli(g, cfgd)
+                _ck_cli(g, g2, cfgd)
             finally:
                 await router.aclose()
                 g.stop()
@@ -367,3 +368,53 @@ async def _stream_cli(g, cfgd):
         await p2.wait()
         assert [k['id'] for k in httpx2.get(f'{g.url}/api/kernels').json()] == [ext]
     finally: httpx2.delete(f'{g.url}/api/kernels/{ext}')
+
+
+def _ck_cli(g, g2, cfgd):
+    from concurrent.futures import ThreadPoolExecutor
+    def run(env, *args, stdin=None):
+        cmd = [sys.executable, '-c', 'import sys; from clikernel.cmd import main; sys.exit(main())', *args]
+        return subprocess.run(cmd, input=stdin, text=True, capture_output=True, env=env, timeout=30)
+    with tempfile.TemporaryDirectory() as td:
+        base = {k: v for k, v in os.environ.items() if not k.startswith('CLIKERNEL_') and k != 'WARMPY'}
+        base |= dict(XDG_CACHE_HOME=td, XDG_RUNTIME_DIR=td, CLIKERNEL_CFGDIR=str(cfgd), JUPYGATE_URL=g.url, ANTIGRAVITY_CONVERSATION_ID='ck-a1')
+        no_gw = run(base | dict(JUPYGATE_URL='http://127.0.0.1:1', WARMPY='0'), 'exec', '1')
+        assert no_gw.returncode == 1 and 'no resident jupygate gateway' in no_gw.stderr
+        bad_rem = run(base | dict(WARMPY='0'), 'list', '--host', 'http://127.0.0.1:1')
+        assert bad_rem.returncode == 1 and 'could not connect to gateway' in bad_rem.stderr and 'service install' not in bad_rem.stderr
+        try:
+            r = run(base, 'docs')
+            assert r.returncode == 0 and '𝍁# clikernel' in r.stdout and not list(Path(td, 'clikernel').glob('*.json'))
+            assert run(base, 'list').returncode == 0 and not list(Path(td, 'clikernel').glob('*.json'))
+            with ThreadPoolExecutor(2) as ex:
+                p1, p2 = [f.result() for f in (ex.submit(run, base, 'exec', 'x = 21; x * 2'), ex.submit(run, base, 'exec', 'import os; os.environ["JUPYGATE_AGENT"]'))]
+            assert p1.returncode == 0 and p2.returncode == 0 and len(httpx.get(f'{g.url}/api/kernels').json()) == 1
+            assert sum('New kernel for this subagent' in p.stdout for p in (p1, p2)) == 1
+            assert p1.stdout.rstrip().endswith('42') and p2.stdout.rstrip().endswith('ck-a1')
+            assert run(base, stdin='x + 1\n').stdout.strip() == '22'
+            with ThreadPoolExecutor(2) as ex:
+                w1, w2 = [f.result() for f in (ex.submit(run, base, 'exec', 'import time; time.sleep(0.2); "w1"'), ex.submit(run, base, 'exec', 'import time; time.sleep(0.2); "w2"'))]
+            assert w1.returncode == 0 and w2.returncode == 0 and w1.stdout.strip() == 'w1' and w2.stdout.strip() == 'w2'
+            assert 'NameError' in run(base, 'exec', '--agent', 'ck-a2', 'x').stdout
+            assert 'closed 1 session(s)' in run(base, 'close', '--agent', 'ck-a2').stdout
+            assert run(base, 'exec', 'import subprocess').returncode == 1
+            assert run(base, 'exec', '-q', 's = """a\\nb"""\nlen(s)').stdout.strip() == '3'
+            with ThreadPoolExecutor(2) as ex:
+                b1, b2 = [f.result() for f in (ex.submit(run, base, 'exec', "print('a' * 11_000)"), ex.submit(run, base, 'exec', "print('b' * 11_000)"))]
+            id1, id2 = [re.search(r'%cont (\w+) for next', b.stdout).group(1) for b in (b1, b2)]
+            assert id1 != id2 and all(len(b.stdout.encode()) <= 9_500 for b in (b1, b2))
+            assert 'a' * 100 in run(base, 'exec', f'%cont {id1}').stdout and 'b' * 100 in run(base, 'exec', f'%cont {id2}').stdout
+            img = run(base, 'exec', 'from PIL import Image\nImage.new("RGB", (20, 20), "red")').stdout
+            m = re.search(r'\[image/jpeg image saved: ([^\]]+)\]', img)
+            assert m and Path(m.group(1)).is_file()
+            kept = re.search(r'created kernel (\S+)', run(base, 'create', 'py', '--no-autoclose').stdout).group(1)
+            assert run(base, 'create', 'py', '--host', 'alt').returncode == 0
+            assert run(base, 'exec', 'alt_v = 7; alt_v').stdout.strip() == '7'
+            spath = next(Path(td, 'clikernel').glob('*.json'))
+            sid_alt = json.loads(spath.read_text())['sessions']['alt'][1]
+            assert httpx.delete(f'{g2.url}/mcp', headers={'Mcp-Session-Id': sid_alt}).status_code == 204
+            assert run(base, 'exec', '9 * 9').stdout.rstrip().endswith('81')
+            assert 'closed 2 session(s)' in run(base, 'close').stdout and not list(Path(td, 'clikernel').glob('*.json'))
+            assert [k['id'] for k in httpx.get(f'{g.url}/api/kernels').json()] == [kept] and httpx.get(f'{g2.url}/api/kernels').json() == []
+            httpx.delete(f'{g.url}/api/kernels/{kept}')
+        finally: run(base, '--warmpy-stop')

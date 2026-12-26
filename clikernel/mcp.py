@@ -10,7 +10,7 @@ Before forwarding `exec`, the router intercepts `%cont` / `%cont <id>` to page t
 from collections import defaultdict
 from contextlib import suppress
 from pathlib import Path
-import asyncio, httpx, json, re, signal, sys, tempfile, time
+import asyncio, httpx, json, re, secrets, signal, sys, tempfile, time
 
 from fastcore.basics import first
 from fastcore.script import call_parse, store_true
@@ -76,6 +76,49 @@ def _stack(blocks):
     return out
 
 
+def _check_cell(code, quiet):
+    fired = scan(code)
+    if blocks := [r.note for r in fired if r.block]: return ' '.join(blocks) + ' (If the block seems wrong here, tell your user.)', ''
+    return None, '' if quiet else ''.join(f'<note>\n{r.note}\n</note>\n' for r in fired)
+
+
+def _cap_text(content, pages, outdir, maxout, note='', next_id=None):
+    note_blk = [dict(type='text', text=note)] if note else []
+    if not maxout: return note_blk + content
+    data = ''.join(b.get('text', '') for b in content if b['type'] == 'text').encode()
+    note_bytes = len(note.encode('utf-8')) + 1 if note else 0
+    if len(data) + note_bytes <= maxout: return note_blk + content
+    d = Path(outdir() if callable(outdir) else outdir)
+    d.mkdir(parents=True, exist_ok=True)
+    oid = next_id() if callable(next_id) else (next_id or secrets.token_hex(4))
+    path, total = d/f'out_{oid}.txt', len(data)
+    path.write_bytes(data)
+    mk_foot = lambda rem: f'\n[truncated: {rem:,} of {total:,} bytes left; full output: {path}; %cont or %cont {oid} for next]'
+    chunk, offset = _page(data, 0, maxout - note_bytes, mk_foot)
+    if offset < total: pages.setdefault('conts', {})[oid], pages['last'] = [str(path), offset], oid
+    return note_blk + [dict(type='text', text=chunk)] + [b for b in content if b['type'] != 'text']
+
+
+def _cont_page(pages, maxout, oid):
+    aconts = pages.get('conts') or {}
+    key = oid or pages.get('last')
+    if not key or key not in aconts:
+        msg = f'No pending output with id {oid}.' if oid else 'No pending output to continue.'
+        return dict(isError=True, content=[dict(type='text', text=msg)])
+    path, offset = Path(aconts[key][0]), aconts[key][1]
+    if not path.exists():
+        aconts.pop(key, None)
+        return dict(isError=True, content=[dict(type='text', text=f'Overflow file missing: {path}')])
+    data = path.read_bytes()
+    mk_foot = lambda rem: f'\n[{rem:,} of {len(data):,} bytes left; %cont or %cont {key} for next]'
+    chunk, new_offset = _page(data, offset, maxout or len(data) + 16, mk_foot)
+    if new_offset >= len(data):
+        aconts.pop(key, None)
+        if pages.get('last') == key: pages.pop('last', None)
+    else: aconts[key], pages['last'] = [str(path), new_offset], key
+    return dict(content=[dict(type='text', text=chunk)])
+
+
 class Router:
     "Route stdio MCP JSON-RPC messages to `jupygate` with one session per `(host, agent)` and per-caller host state."
     def __init__(
@@ -88,7 +131,7 @@ class Router:
     ):
         self.cfgdir, self.quiet, self.maxout, self.url, self.agent_idle = cfgdir, quiet, maxout, url, agent_idle
         self.sessions, self.cur, self.inflight, self.child = {}, {}, {}, None
-        self._tmpdir, self._out_seq, self._conts, self._last = None, 0, {}, {}
+        self._tmpdir, self._out_seq, self._pages = None, 0, defaultdict(dict)
         self._locks, self._last_used, self._reaper = defaultdict(asyncio.Lock), {}, None
         self._local = MCPServer(**_identity())
 
@@ -101,8 +144,7 @@ class Router:
         key = host, agent
         async with self._locks[key]:
             if key in self.sessions: return self.sessions[key]
-            if not host and agent is None:
-                s, self.child = await default_gateway(self.cfgdir, self.quiet, url=self.url)
+            if not host and agent is None: s, self.child = await default_gateway(self.cfgdir, self.quiet, url=self.url)
             else:
                 if host:
                     url, token, verify = resolve(host, self.cfgdir)
@@ -110,8 +152,7 @@ class Router:
                 else:
                     parent = await self.session()
                     url, token, verify, local = parent.url, parent.token, parent.verify, parent.local
-                d = session_defaults(self.cfgdir, self.quiet, local=local)
-                if agent is not None: d.setdefault('env', {})['JUPYGATE_AGENT'] = agent
+                d = session_defaults(self.cfgdir, self.quiet, local=local, agent=agent)
                 s = await Gateway(url, token, verify).initialize(d)
             self.sessions[key] = s
             if agent is not None:
@@ -128,6 +169,7 @@ class Router:
                 if any(v is self.sessions.get(key) for v in self.inflight.values()): continue
                 s = self.sessions.pop(key, None)
                 self._last_used.pop(key, None)
+                if not any(a == key[1] for _, a in self.sessions): self._pages.pop(key[1], None)
                 if s is not None:
                     with suppress(Exception): await s.aclose()
 
@@ -141,42 +183,18 @@ class Router:
         return [*ts, _DOCS_TOOL]
 
 
-    def _cap_text(self, content, agent, note=''):
-        note_blk = [dict(type='text', text=note)] if note else []
-        if not self.maxout: return note_blk + content
-        data = ''.join(b.get('text', '') for b in content if b['type'] == 'text').encode()
-        note_bytes = len(note.encode('utf-8')) + 1 if note else 0
-        if len(data) + note_bytes <= self.maxout: return note_blk + content
+    def _outdir(self):
         if self._tmpdir is None: self._tmpdir = tempfile.TemporaryDirectory(prefix='clikernel-')
-        self._out_seq += 1
-        oid = str(self._out_seq)
-        path = Path(self._tmpdir.name)/f'out_{oid}.txt'
-        path.write_bytes(data)
-        total = len(data)
-        mk_foot = lambda rem: f'\n[truncated: {rem:,} of {total:,} bytes left; full output: {path}; %cont or %cont {oid} for next]'
-        chunk, offset = _page(data, 0, self.maxout - note_bytes, mk_foot)
-        if offset < total:
-            self._conts.setdefault(agent, {})[oid] = (path, offset)
-            self._last[agent] = oid
-        return note_blk + [dict(type='text', text=chunk)] + [b for b in content if b['type'] != 'text']
+        return self._tmpdir.name
 
-    def _cont(self, agent, oid=None):
-        aconts = self._conts.get(agent) or {}
-        key = oid or self._last.get(agent)
-        if not key or key not in aconts:
-            msg = f'No pending output with id {oid}.' if oid else 'No pending output to continue.'
-            return dict(isError=True, content=[dict(type='text', text=msg)])
-        path, offset = aconts[key]
-        data = path.read_bytes()
-        mk_foot = lambda rem: f'\n[{rem:,} of {len(data):,} bytes left; %cont or %cont {key} for next]'
-        chunk, new_offset = _page(data, offset, self.maxout, mk_foot)
-        if new_offset >= len(data):
-            aconts.pop(key, None)
-            if self._last.get(agent) == key: self._last.pop(agent, None)
-        else:
-            aconts[key] = (path, new_offset)
-            self._last[agent] = key
-        return dict(content=[dict(type='text', text=chunk)])
+    def _next_oid(self):
+        self._out_seq += 1
+        return str(self._out_seq)
+
+    def _cap_text(self, content, agent, note=''):
+        return _cap_text(content, self._pages[agent], self._outdir, self.maxout, note, self._next_oid)
+
+    def _cont(self, agent, oid=None): return _cont_page(self._pages[agent], self.maxout, oid)
 
     async def _send(self, key, msg):
         for retry in (False, True):
@@ -186,6 +204,7 @@ class Router:
             except httpx.HTTPStatusError as e:
                 if e.response.status_code != 404 or retry: raise
                 if self.sessions.get(key) is s: self.sessions.pop(key)
+                with suppress(Exception): await s.tr.aclose()
             finally:
                 if key[1] is not None and key in self.sessions: self._last_used[key] = time.monotonic()
 
@@ -229,11 +248,8 @@ class Router:
         if tool == 'exec':
             code = args.get('code', '')
             if m := _CONT_RE.match(code.strip()): return jresp(id, self._cont(agent, m[1]))
-            fired = scan(code)
-            if blocks := [r.note for r in fired if r.block]:
-                text = ' '.join(blocks) + ' (If the block seems wrong here, tell your user.)'
-                return jresp(id, dict(isError=True, content=[dict(type='text', text=text)]))
-            if not self.quiet: note = ''.join(f'<note>\n{r.note}\n</note>\n' for r in fired)
+            err, note = _check_cell(code, self.quiet)
+            if err: return jresp(id, dict(isError=True, content=[dict(type='text', text=err)]))
             cwd = args.pop('cwd', None)
         host = args.pop('host', '') or ''
         if tool not in HOSTED: host = self.cur.setdefault(agent, self.cur.get(None, ''))
