@@ -24,7 +24,7 @@ dependencies = [
   "ipycore>=0.1.1",
   "warmpy>=0.1.6",
 ]
-version = "0.2.32"
+version = "0.2.33"
 
 [project.optional-dependencies]
 dev = [
