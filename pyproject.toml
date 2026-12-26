@@ -29,6 +29,7 @@ version = "0.2.33"
 [project.optional-dependencies]
 dev = [
   "fastship",
+  "jupyasyncclient>=0.2.40",
   "pytest",
 ]
 

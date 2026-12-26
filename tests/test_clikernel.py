@@ -108,7 +108,7 @@ def test_framing_paging_and_hooks():
 
 def test_config_and_gateway():
     async def _run():
-        with tempfile.TemporaryDirectory() as td:
+        with tempfile.TemporaryDirectory() as td, start_gateway() as g:
             cfgd = Path(td)
             (cfgd/'session').write_text('T\n')
             (cfgd/'gateways.toml').write_text(f'[gateways.solveit]\nurl = "https://s.example.com/rusty"\ntoken_file = "{cfgd/"session"}"\nverify = false\n[gateways.bad]\nurl = "https://x"\ntoken = "a"\ntoken_env = "B"\n')
@@ -132,7 +132,6 @@ def test_config_and_gateway():
             with modified_env(CLAUDE_CODE_SESSION_ID='s1', CODEX_THREAD_ID='t1'): remote = session_defaults(cfgd, local=False)
             assert remote['env'] == {'CLAUDE_CODE_SESSION_ID': 's1', 'CODEX_THREAD_ID': 't1'} and 'cwd' not in remote
 
-            g = start_gateway()
             gw2 = None
             try:
                 with modified_env(CLIK_DEMO='via-defaults'):
@@ -190,29 +189,30 @@ def test_config_and_gateway():
                     with modified_env(CLIKERNEL_HOST='http://127.0.0.1:1'):
                         with pytest.raises(httpx.ConnectError): await default_gateway(cfgd)
                     with modified_env('CLIKERNEL_HOST'):
-                        go, child = await default_gateway(cfgd, url='http://127.0.0.1:1')
+                        router = Router(cfgd, url='http://127.0.0.1:1')
+                        go = await router.session()
                         try:
-                            assert child is not None and go.url == child.url
+                            assert router.child is not None and go.url == router.child.url
                             assert 'ready' in await go.text('create', kernel='py')
                             assert await go.text('exec', code="import os; os.environ['CLIK_DEMO']") == 'via-defaults'
-                        finally:
-                            await go.aclose()
-                            if child: child.stop()
+                            httpx.delete(f'{go.url}/mcp', headers={'Mcp-Session-Id': go.tr.sess}).raise_for_status()
+                            assert 'result' in await router.dispatch(jreq('tools/list', 1))
+                            assert (await router.session()).url == go.url
+                        finally: await router.aclose()
             finally:
                 if gw2: await gw2.aclose()
-                g.stop()
     asyncio.run(_run())
 
 
+_ALT_AUTH = {'Authorization': 'Bearer test'}
 def test_router_and_stream_cli():
     async def _run():
-        with tempfile.TemporaryDirectory() as td:
+        with tempfile.TemporaryDirectory() as td, start_gateway() as g, start_gateway(token='test') as g2:
             cfgd = Path(td)
             (cfgd/'startup.py').write_text('base = 42; print("ready")\n')
             (cfgd/'extra-docs').mkdir()
             (cfgd/'extra-docs'/'guide.py').write_text('"""Extra guide."""\nx = 1\n')
-            g, g2 = start_gateway(), start_gateway()
-            (cfgd/'gateways.toml').write_text(f'[gateways.alt]\nurl = "{g2.url}"\n')
+            (cfgd/'gateways.toml').write_text(f'[gateways.alt]\ntoken = "test"\nurl = "{g2.url}"\n')
             router = Router(cfgd, url=g.url)
             ids = count(2)
             async def call(name, **args): return (await router.dispatch(jtool(name, next(ids), **args)))['result']
@@ -324,13 +324,11 @@ raise ValueError('stop here')""")
 
                 await router.aclose()
                 assert router.child is None and not tmpdir.exists()
-                assert httpx.get(f'{g.url}/api/kernels').json() == [] and httpx.get(f'{g2.url}/api/kernels').json() == []
+                assert httpx.get(f'{g.url}/api/kernels').json() == [] and httpx.get(f'{g2.url}/api/kernels', headers=_ALT_AUTH).json() == []
                 await _stream_cli(g, cfgd)
                 _ck_cli(g, g2, cfgd)
             finally:
                 await router.aclose()
-                g.stop()
-                g2.stop()
     asyncio.run(_run())
 
 
@@ -389,8 +387,10 @@ def _ck_cli(g, g2, cfgd):
             with ThreadPoolExecutor(2) as ex:
                 p1, p2 = [f.result() for f in (ex.submit(run, base, 'exec', 'x = 21; x * 2'), ex.submit(run, base, 'exec', 'import os; os.environ["JUPYGATE_AGENT"]'))]
             assert p1.returncode == 0 and p2.returncode == 0 and len(httpx.get(f'{g.url}/api/kernels').json()) == 1
-            assert sum('New kernel for this subagent' in p.stdout for p in (p1, p2)) == 1
+            assert sum('created kernel ' in p.stdout for p in (p1, p2)) == 1
             assert p1.stdout.rstrip().endswith('42') and p2.stdout.rstrip().endswith('ck-a1')
+            r = run(base | dict(JUPYGATE_URL=g2.url, WARMPY='0'), 'close')
+            assert r.returncode == 0 and 'closed 0 session(s)' in r.stdout and r.stderr
             assert run(base, stdin='x + 1\n').stdout.strip() == '22'
             with ThreadPoolExecutor(2) as ex:
                 w1, w2 = [f.result() for f in (ex.submit(run, base, 'exec', 'import time; time.sleep(0.2); "w1"'), ex.submit(run, base, 'exec', 'import time; time.sleep(0.2); "w2"'))]
@@ -410,11 +410,14 @@ def _ck_cli(g, g2, cfgd):
             kept = re.search(r'created kernel (\S+)', run(base, 'create', 'py', '--no-autoclose').stdout).group(1)
             assert run(base, 'create', 'py', '--host', 'alt').returncode == 0
             assert run(base, 'exec', 'alt_v = 7; alt_v').stdout.strip() == '7'
+            Path(td, 'gateways.toml').write_text(f'[gateways.alt]\nurl = "{g2.url}"\n')
+            denied = run(base, 'close', '--host', 'alt', '--cfgdir', td)
+            assert run(base, 'exec', 'alt_v').stdout.strip() == '7' and denied.stderr
             spath = next(Path(td, 'clikernel').glob('*.json'))
             sid_alt = json.loads(spath.read_text())['sessions']['alt'][1]
-            assert httpx.delete(f'{g2.url}/mcp', headers={'Mcp-Session-Id': sid_alt}).status_code == 204
+            assert httpx.delete(f'{g2.url}/mcp', headers={**_ALT_AUTH, 'Mcp-Session-Id': sid_alt}).status_code == 204
             assert run(base, 'exec', '9 * 9').stdout.rstrip().endswith('81')
             assert 'closed 2 session(s)' in run(base, 'close').stdout and not list(Path(td, 'clikernel').glob('*.json'))
-            assert [k['id'] for k in httpx.get(f'{g.url}/api/kernels').json()] == [kept] and httpx.get(f'{g2.url}/api/kernels').json() == []
+            assert [k['id'] for k in httpx.get(f'{g.url}/api/kernels').json()] == [kept] and httpx.get(f'{g2.url}/api/kernels', headers=_ALT_AUTH).json() == []
             httpx.delete(f'{g.url}/api/kernels/{kept}')
         finally: run(base, '--warmpy-stop')
