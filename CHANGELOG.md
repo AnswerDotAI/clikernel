@@ -2,6 +2,13 @@
 
 <!-- do not remove -->
 
+## 0.2.35
+
+### New Features
+
+- Use saved kernel sessions from Python and ck ([#89](https://github.com/AnswerDotAI/clikernel/pull/89)), thanks to [@jph00](https://github.com/jph00)
+
+
 ## 0.2.34
 
 ### Breaking Changes
