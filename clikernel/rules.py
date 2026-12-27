@@ -152,9 +152,8 @@ def _s_repls(tree):
     for c in _calls(tree):
         if _callee(c) not in ('exhash', 'file_exhash', 'cell_exhash'): continue
         for n in ast.walk(c):
-            if not (isinstance(n, ast.Tuple) and len(n.elts) >= 4): continue
-            if not (isinstance(n.elts[1], ast.Constant) and n.elts[1].value == 's'): continue
-            if isinstance(n.elts[3], ast.Constant) and isinstance(n.elts[3].value, str): yield n.elts[3].value
+            match n:
+                case ast.Tuple(elts=[_, ast.Constant('s'), _, ast.Constant(str() as repl), *_]): yield repl
 
 
 def _s_newline(tree, src): return any('\\n' in r for r in _s_repls(tree))

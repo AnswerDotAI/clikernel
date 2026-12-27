@@ -65,7 +65,6 @@ async def _close(host, cfgdir, spath, outdir):
         if host and h != host: continue
         try:
             gw = _saved_gateway(saved, h, resolve(h, cfgdir))
-            if gw is None: raise ValueError('restore the original gateway settings to close this session')
             await gw.attach()
             await gw.aclose()
             if gw.tr.sess: raise ValueError('gateway refused session termination')
@@ -85,56 +84,36 @@ async def _close(host, cfgdir, spath, outdir):
 
 def _saved_gateway(state, host, target):
     from .core import Gateway
-    if (sv := state.get('sessions', {}).get(host)) and sv[0] == target[0]:
+    if sv := state.get('sessions', {}).get(host):
+        if sv[0] != target[0]: raise ValueError('gateway URL changed; restore the original settings and run ck close or use a different --agent')
         return Gateway(*target, sess=sv[1], proto=sv[2])
 
 
 async def _call_gateway(tool, kw, host, cfgdir, quiet, agent, cull_idle, spath):
     import asyncio, httpx
-    from .core import Gateway, is_uds, resolve, session_defaults
+    from .core import Gateway, _is_local, resolve, session_defaults
     from .mcp import HOSTED, _created, _stack
 
-    state0 = _load(spath)
-    if not host and tool not in HOSTED: host = state0.get('host', '')
-    target = resolve(host, cfgdir)
-    url = target[0]
-    local = is_uds(url) or (not host and not os.environ.get('CLIKERNEL_HOST'))
-    if tool == 'create' and local: kw = kw | dict(cwd=os.getcwd())
-    saved = _saved_gateway(state0, host, target)
-
-    async def init_gw():
-        return await Gateway(*target).initialize(session_defaults(cfgdir, quiet, local=local, agent=agent, cull_idle=cull_idle))
-
-    async def open_gw(stale):
-        if saved and stale is None: return await saved.attach()
-        with _locked_state(spath) as state:
-            if (gw := _saved_gateway(state, host, target)) and gw.tr.sess != stale: return await gw.attach()
-            gw = await init_gw()
-            state.setdefault('sessions', {})[host] = [url, gw.tr.sess, gw.tr.proto]
-            return gw
-
-    temporary = tool == 'list_kernels' and not saved
-    gw = None
+    gw, opened, temporary = None, [], False
     try:
-        stale = None
-        for retry in (False, True):
-            gw = await init_gw() if temporary else await open_gw(stale)
-            try:
-                res = await gw.call(tool, **kw)
-                break
-            except httpx.HTTPStatusError as e:
-                if e.response.status_code != 404 or retry or temporary: raise
-                stale = gw.tr.sess
-                with suppress(Exception): await gw.tr.aclose()
-                gw = None
-        opened = []
-        if tool == 'exec' and res.get('_meta', {}).get('no_current_kernel'):
-            with _locked_state(spath):
-                if not await gw.current_kernel():
-                    r = await gw.call('create', kernel='py', **(dict(cwd=os.getcwd()) if local else {}))
+        with _locked_state(spath) as state:
+            if not host and tool not in HOSTED: host = state.get('host', '')
+            target = resolve(host, cfgdir)
+            url = target[0]
+            local = _is_local(host, url)
+            if gw := _saved_gateway(state, host, target): await gw.attach()
+            else:
+                temporary = True
+                gw = await Gateway(*target).initialize(session_defaults(cfgdir, quiet, local=local, agent=agent, cull_idle=cull_idle))
+                if tool == 'exec':
+                    r = await gw.call('create', kernel='py')
                     if r.get('isError'): return r
                     opened = _created(r['content'], quiet)
-            res = await gw.call(tool, **kw)
+                if tool != 'list_kernels':
+                    state.setdefault('sessions', {})[host] = [url, gw.tr.sess, gw.tr.proto]
+                    temporary = False
+        if tool == 'create' and local: kw = kw | dict(cwd=os.getcwd())
+        res = await gw.call(tool, **kw)
         if opened and not res.get('isError'): res['content'] = _stack(opened + res['content'])
         if not res.get('isError') and tool in ('create', 'use_kernel'):
             with _locked_state(spath) as state:
@@ -148,7 +127,13 @@ async def _call_gateway(tool, kw, host, cfgdir, quiet, agent, cull_idle, spath):
         msg = (f'no resident jupygate gateway found at {url}; start one with `jupygate` or `jupygate service install`'
             if local and not host else f'could not connect to gateway {host or url} at {url}')
         raise RuntimeError(msg) from None
-    except httpx.HTTPError as e: raise RuntimeError(str(e)) from None
+    except httpx.HTTPError as e:
+        if gw is None or temporary or not isinstance(e, httpx.HTTPStatusError) or e.response.status_code != 404:
+            raise RuntimeError(str(e)) from None
+        with _locked_state(spath) as current:
+            sessions = current.get('sessions', {})
+            if sessions.get(host) == state['sessions'][host]: del sessions[host]
+        raise RuntimeError(f'gateway session lost at {url}; use ck create or ck use to select a kernel') from None
     finally:
         if gw is not None:
             with suppress(Exception): await (gw if temporary else gw.tr).aclose()
@@ -164,7 +149,7 @@ def main(
     maxout:int=None,       # Max UTF-8 bytes per reply (0 disables; default 40000, 9500 in Antigravity)
     cfgdir:str=None,       # Config directory for startup.py, gateways.toml, and extra-docs/
     autoclose:bool=True,   # Stop new kernel on idle/close (`--no-autoclose` keeps it)
-    cull_idle:float=None,  # Idle seconds before gateway culls autoclose kernels (default 1800; 0 disables)
+    cull_idle:float=None,  # Idle timeout for autoclose kernels, set when opening a session (seconds, default 1800; 0 for no override)
 ):
     "Run a one-shot command against a persistent kernel on a resident `jupygate` gateway."
     import asyncio
@@ -207,7 +192,7 @@ def main(
         err, note = _check_cell(code, quiet)
         if err: return _emit(dict(isError=True, content=[dict(type='text', text=err)]), outdir)
         kw = dict(code=code)
-    elif cmd == 'create': kw = dict(kernel=arg or 'py', **({} if autoclose else dict(autoclose=False)))
+    elif cmd == 'create': kw = dict(kernel=arg or 'py', autoclose=autoclose)
     elif cmd == 'use' and not arg: raise CliError('use requires a kernel ID or prefix')
     else: kw = dict(kernel=arg) if arg else {}
 

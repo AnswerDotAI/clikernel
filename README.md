@@ -67,7 +67,7 @@ Run `solveit-login` to sign in through your browser and save that session file w
 
 ``` sh
 ck create                    # create a Python kernel on the local gateway
-ck exec "x = 21; x * 2"      # run code (auto-creates a Python kernel if none is current)
+ck exec "x = 21; x * 2"      # run code in the current kernel
 ck <<'EOF'                   # bare `ck` defaults to `exec` reading stdin
 x + 1
 EOF
@@ -76,7 +76,13 @@ ck list                      # list gateway kernels (also: use, restart, interru
 ck close                     # terminate this agent's gateway sessions and autoclose kernels
 ```
 
-`ck` requires a resident gateway (`jupygate` or `jupygate service install`) and exits with an error if none is listening. Per-agent session IDs and `%cont` continuation state are stored under `$XDG_CACHE_HOME/clikernel/`, keyed by `--agent` (defaulting to `CLIKERNEL_AGENT`, `ANTIGRAVITY_CONVERSATION_ID`, `CLAUDE_CODE_SESSION_ID`, `CODEX_THREAD_ID`, or `default`). `jupygate` culls idle `autoclose` kernels after `--cull-idle` seconds (default `1800`; pass `--no-autoclose` on `create` to keep a kernel). Under Antigravity (`ANTIGRAVITY_CONVERSATION_ID` set), `--maxout` defaults to `9500` bytes unless `--maxout` or `CLIKERNEL_MAXOUT` is set. Image outputs are saved under the agent cache directory and printed as `[<mime> image saved: <path>]`. Pass `--warmpy-stop` to stop the background warmpy worker or `--warmpy-once` (`WARMPY=0`) to run in-process.
+`ck exec` starts Python when it opens a session. If the gateway loses the session or its current kernel, `ck` reports the error without rerunning the cell. Use `ck create` or `ck use` to select a kernel. If the gateway URL changes, `ck` refuses to reuse the session name. Restore the original URL and run `ck close`, or use a different `--agent`.
+
+`ck` requires a resident gateway (`jupygate` or `jupygate service install`) and exits with an error if none is listening. Per-agent session IDs and `%cont` continuation state are stored under `$XDG_CACHE_HOME/clikernel/`, keyed by `--agent` (defaulting to `CLIKERNEL_AGENT`, `ANTIGRAVITY_CONVERSATION_ID`, `CLAUDE_CODE_SESSION_ID`, `CODEX_THREAD_ID`, or `default`).
+
+Set `--cull-idle` when opening a session (seconds, default `1800`, `0` for no session timeout). Later commands reuse that setting. Use `ck create --no-autoclose` to exempt a kernel from the session timeout and keep it after `ck close`.
+
+Under Antigravity (`ANTIGRAVITY_CONVERSATION_ID` set), `--maxout` defaults to `9500` bytes unless `--maxout` or `CLIKERNEL_MAXOUT` is set. Image outputs are saved under the agent cache directory and printed as `[<mime> image saved: <path>]`. Pass `--warmpy-stop` to stop the background warmpy worker or `--warmpy-once` (`WARMPY=0`) to run in-process.
 
 ## The stream protocol
 

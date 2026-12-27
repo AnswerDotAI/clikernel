@@ -391,11 +391,15 @@ def _ck_cli(g, g2, cfgd):
             assert p1.stdout.rstrip().endswith('42') and p2.stdout.rstrip().endswith('ck-a1')
             r = run(base | dict(JUPYGATE_URL=g2.url, WARMPY='0'), 'close')
             assert r.returncode == 0 and 'closed 0 session(s)' in r.stdout and r.stderr
+            moved = run(base | dict(JUPYGATE_URL=g2.url, CLIKERNEL_TOKEN='test', WARMPY='0'), 'exec', '6 * 7')
+            assert moved.returncode == 1 and 'gateway URL changed' in moved.stderr
             assert run(base, stdin='x + 1\n').stdout.strip() == '22'
             with ThreadPoolExecutor(2) as ex:
                 w1, w2 = [f.result() for f in (ex.submit(run, base, 'exec', 'import time; time.sleep(0.2); "w1"'), ex.submit(run, base, 'exec', 'import time; time.sleep(0.2); "w2"'))]
             assert w1.returncode == 0 and w2.returncode == 0 and w1.stdout.strip() == 'w1' and w2.stdout.strip() == 'w2'
             assert 'NameError' in run(base, 'exec', '--agent', 'ck-a2', 'x').stdout
+            assert run(base, 'delete', '--agent', 'ck-a2').returncode == 0
+            assert run(base, 'exec', '--agent', 'ck-a2', '9 * 9').returncode == 1
             assert 'closed 1 session(s)' in run(base, 'close', '--agent', 'ck-a2').stdout
             assert run(base, 'exec', 'import subprocess').returncode == 1
             assert run(base, 'exec', '-q', 's = """a\\nb"""\nlen(s)').stdout.strip() == '3'
@@ -416,8 +420,8 @@ def _ck_cli(g, g2, cfgd):
             spath = next(Path(td, 'clikernel').glob('*.json'))
             sid_alt = json.loads(spath.read_text())['sessions']['alt'][1]
             assert httpx.delete(f'{g2.url}/mcp', headers={**_ALT_AUTH, 'Mcp-Session-Id': sid_alt}).status_code == 204
-            assert run(base, 'exec', '9 * 9').stdout.rstrip().endswith('81')
-            assert 'closed 2 session(s)' in run(base, 'close').stdout and not list(Path(td, 'clikernel').glob('*.json'))
+            assert run(base, 'exec', '9 * 9').returncode == 1
+            assert 'closed 1 session(s)' in run(base, 'close').stdout and not list(Path(td, 'clikernel').glob('*.json'))
             assert [k['id'] for k in httpx.get(f'{g.url}/api/kernels').json()] == [kept] and httpx.get(f'{g2.url}/api/kernels', headers=_ALT_AUTH).json() == []
             httpx.delete(f'{g.url}/api/kernels/{kept}')
         finally: run(base, '--warmpy-stop')
