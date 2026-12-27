@@ -8,14 +8,14 @@ Before forwarding `exec`, the router intercepts `%cont` / `%cont <id>` to page t
 # - title: MCP router and hooks
 
 from collections import defaultdict
-from contextlib import suppress
+from contextlib import nullcontext, suppress
 from pathlib import Path
 import asyncio, httpx, json, re, secrets, signal, sys, tempfile, time
 
 from fastcore.basics import first
 from fastcore.script import call_parse, store_true
 from mcpmini.core import MCPServer, jerr, jresp, serve_stdio
-from .core import Gateway, default_gateway, _is_local, read_docs, resolve, session_defaults, _identity
+from .core import Gateway, default_gateway, read_docs, session_defaults, _identity
 from .rules import scan
 
 __all__ = ['Router', 'main', 'hook', 'agent_input', 'HOST_PARAM', 'HOSTED', 'MAXOUT', 'AGENT_IDLE', 'AGENT_KERNEL']
@@ -23,7 +23,7 @@ __all__ = ['Router', 'main', 'hook', 'agent_input', 'HOST_PARAM', 'HOSTED', 'MAX
 HOST_PARAM = {'type': 'string', 'description': 'Gateway to target: a gateways.toml name; omit or empty for the default local gateway'}
 HOSTED = ('list_kernels', 'use_kernel', 'create')
 _DOCS_TOOL = dict(name='docs', description='Return clikernel usage docs and all configured extra docs (call if not in full in context).', inputSchema=dict(type='object', properties={}))
-_DOCS_HINT = 'Run `docs()` if clikernel and extra docs are not in full in context.'
+_DOCS_HINT = 'If the full clikernel and extra docs are not in context, call the `docs` MCP tool or run `ck docs`.'
 MAXOUT = 40_000
 AGENT_IDLE = 1800
 AGENT_KERNEL = "New kernel for this subagent: names from any other kernel, the parent's included, aren't defined here."
@@ -82,47 +82,62 @@ def _created(content, quiet, *, auto=False):
     return content if quiet else _stack(content)
 
 
-def _check_cell(code, quiet):
+def _register(pages, key, path, offset):
+    pages.setdefault('conts', {})[key] = [str(path), offset]
+    pages['last'] = key
+
+class Pager:
+    "Cap one reply or advance a saved cursor. Enter the caller's page store only for the cursor operation."
+    def __init__(self, pages, maxout, outdir, next_id=lambda: secrets.token_hex(4)):
+        self.pages, self.maxout, self.outdir, self.next_id = pages, maxout, outdir, next_id
+
+    async def cap(self, content, note=''):
+        content = _cap_images(content)
+        note_blk = [dict(type='text', text=note)] if note else []
+        if not self.maxout: return note_blk + content
+        data = ''.join(b.get('text', '') for b in content if b['type'] == 'text').encode()
+        note_bytes = len(note.encode('utf-8')) + 1 if note else 0
+        if len(data) + note_bytes <= self.maxout: return note_blk + content
+        d, oid = Path(self.outdir()), self.next_id()
+        d.mkdir(parents=True, exist_ok=True)
+        path = d/f'out_{oid}.txt'
+        path.write_bytes(data)
+        mk_foot = lambda rem: f'\n[truncated: {rem:,} of {len(data):,} bytes left; full output: {path}; %cont or %cont {oid} for next]'
+        chunk, offset = _page(data, 0, self.maxout - note_bytes, mk_foot)
+        if offset < len(data):
+            async with self.pages as pages: _register(pages, oid, path, offset)
+        return note_blk + [dict(type='text', text=chunk)] + [b for b in content if b['type'] != 'text']
+
+    async def advance(self, oid):
+        async with self.pages as pages:
+            conts = pages.get('conts', {})
+            key = oid or pages.get('last')
+            if key not in conts:
+                msg = f'No pending output with id {oid}.' if oid else 'No pending output to continue.'
+                return dict(isError=True, content=[dict(type='text', text=msg)])
+            path, offset = conts.pop(key)
+            if pages.get('last') == key: del pages['last']
+            if not conts: pages.clear()
+            path = Path(path)
+            if not path.exists(): return dict(isError=True, content=[dict(type='text', text=f'Overflow file missing: {path}')])
+            data = path.read_bytes()
+            mk_foot = lambda rem: f'\n[{rem:,} of {len(data):,} bytes left; %cont or %cont {key} for next]'
+            chunk, offset = _page(data, offset, self.maxout or len(data) + 16, mk_foot)
+            if offset < len(data): _register(pages, key, path, offset)
+            return dict(content=[dict(type='text', text=chunk)])
+
+
+async def local_call(tool, args, cfgdir, quiet, pager):
+    "Return a local tool result or a note for the forwarded reply."
+    if tool == 'docs': return dict(content=await pager.cap([dict(type='text', text=f'𝍁{read_docs(cfgdir)}𝍁')])), ''
+    if tool != 'exec': return None, ''
+    code = args.get('code', '')
+    if m := _CONT_RE.match(code.strip()): return await pager.advance(m[1]), ''
     fired = scan(code)
-    if blocks := [r.note for r in fired if r.block]: return ' '.join(blocks) + ' (If the block seems wrong here, tell your user.)', ''
+    if blocks := [r.note for r in fired if r.block]:
+        msg = ' '.join(blocks) + ' (If the block seems wrong here, tell your user.)'
+        return dict(isError=True, content=[dict(type='text', text=msg)]), ''
     return None, '' if quiet else ''.join(f'<note>\n{r.note}\n</note>\n' for r in fired)
-
-
-def _cap_text(content, pages, outdir, maxout, note='', next_id=None):
-    note_blk = [dict(type='text', text=note)] if note else []
-    if not maxout: return note_blk + content
-    data = ''.join(b.get('text', '') for b in content if b['type'] == 'text').encode()
-    note_bytes = len(note.encode('utf-8')) + 1 if note else 0
-    if len(data) + note_bytes <= maxout: return note_blk + content
-    d = Path(outdir() if callable(outdir) else outdir)
-    d.mkdir(parents=True, exist_ok=True)
-    oid = next_id() if callable(next_id) else (next_id or secrets.token_hex(4))
-    path, total = d/f'out_{oid}.txt', len(data)
-    path.write_bytes(data)
-    mk_foot = lambda rem: f'\n[truncated: {rem:,} of {total:,} bytes left; full output: {path}; %cont or %cont {oid} for next]'
-    chunk, offset = _page(data, 0, maxout - note_bytes, mk_foot)
-    if offset < total: pages.setdefault('conts', {})[oid], pages['last'] = [str(path), offset], oid
-    return note_blk + [dict(type='text', text=chunk)] + [b for b in content if b['type'] != 'text']
-
-
-def _cont_page(pages, maxout, oid):
-    aconts = pages.get('conts') or {}
-    key = oid or pages.get('last')
-    if not key or key not in aconts:
-        msg = f'No pending output with id {oid}.' if oid else 'No pending output to continue.'
-        return dict(isError=True, content=[dict(type='text', text=msg)])
-    path, offset = Path(aconts[key][0]), aconts[key][1]
-    if not path.exists():
-        aconts.pop(key, None)
-        return dict(isError=True, content=[dict(type='text', text=f'Overflow file missing: {path}')])
-    data = path.read_bytes()
-    mk_foot = lambda rem: f'\n[{rem:,} of {len(data):,} bytes left; %cont or %cont {key} for next]'
-    chunk, new_offset = _page(data, offset, maxout or len(data) + 16, mk_foot)
-    if new_offset >= len(data):
-        aconts.pop(key, None)
-        if pages.get('last') == key: pages.pop('last', None)
-    else: aconts[key], pages['last'] = [str(path), new_offset], key
-    return dict(content=[dict(type='text', text=chunk)])
 
 
 class Router:
@@ -156,8 +171,8 @@ class Router:
                 else: s, self.child = await default_gateway(self.cfgdir, self.quiet, url=self.url)
             else:
                 if host:
-                    s = Gateway(*resolve(host, self.cfgdir))
-                    local = _is_local(host, s.url)
+                    s = Gateway.for_host(host, self.cfgdir)
+                    local = s.local
                 else:
                     parent = await self.session()
                     s, local = Gateway(parent.url, parent.token, parent.verify), parent.local
@@ -199,14 +214,9 @@ class Router:
         self._out_seq += 1
         return str(self._out_seq)
 
-    def _cap_text(self, content, agent, note=''):
-        return _cap_text(content, self._pages[agent], self._outdir, self.maxout, note, self._next_oid)
-
-    def _cont(self, agent, oid=None): return _cont_page(self._pages[agent], self.maxout, oid)
-
     async def _discard(self, key, s):
         if self.sessions.get(key) is s: del self.sessions[key]
-        with suppress(Exception): await s.tr.aclose()
+        with suppress(Exception): await s.detach()
 
     async def _send(self, key, msg=None):
         for retry in (False, True):
@@ -253,27 +263,20 @@ class Router:
         id, params = msg['id'], msg['params']
         tool, args = params['name'], params.setdefault('arguments', {})
         agent = args.pop('agent', None) or None
-        if tool == 'docs':
-            block = dict(type='text', text=f'𝍁{read_docs(self.cfgdir)}𝍁')
-            return jresp(id, dict(content=self._cap_text([block], agent)))
-        note, cwd = '', None
-        if tool == 'exec':
-            code = args.get('code', '')
-            if m := _CONT_RE.match(code.strip()): return jresp(id, self._cont(agent, m[1]))
-            err, note = _check_cell(code, self.quiet)
-            if err: return jresp(id, dict(isError=True, content=[dict(type='text', text=err)]))
-            cwd = args.pop('cwd', None)
+        pager = Pager(nullcontext(self._pages[agent]), self.maxout, self._outdir, self._next_oid)
+        local, note = await local_call(tool, args, self.cfgdir, self.quiet, pager)
+        if local is not None: return jresp(id, local)
+        cwd = args.pop('cwd', None) if tool == 'exec' else None
         host = args.pop('host', '') or ''
         if tool not in HOSTED: host = self.cur.setdefault(agent, self.cur.get(None, ''))
         try: res = await self._forward((host, agent), msg, cwd)
         finally: self.inflight.pop(id, None)
         if not res or 'result' not in res: return res
         result = res['result']
-        content = _cap_images(result['content'])
         if not result.get('isError') and tool in ('use_kernel', 'create'):
             self.cur[agent] = host
-            if tool == 'create': content = _created(content, self.quiet)
-        result['content'] = self._cap_text(content, agent, note)
+            if tool == 'create': result['content'] = _created(result['content'], self.quiet)
+        result['content'] = await pager.cap(result['content'], note)
         return res
 
     async def dispatch(

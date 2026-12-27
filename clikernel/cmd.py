@@ -5,12 +5,12 @@
 # - order: 6
 # - title: One-shot CLI
 
-from contextlib import contextmanager, suppress
+from contextlib import asynccontextmanager, suppress
 from enum import StrEnum
 import base64, fcntl, hashlib, json, os, secrets, shutil, sys
 from warmpy import warm_parse
 
-__all__ = ['Cmd', 'main']
+__all__ = ['Cmd', 'KernelClient', 'main']
 
 Cmd = StrEnum('Cmd', 'exec create docs list use restart interrupt delete close')
 _TOOLS = dict(list='list_kernels', use='use_kernel', delete='delete_kernel')
@@ -22,23 +22,21 @@ _AGY_MAXOUT = 9_500
 def _load(spath): return json.loads(spath.read_text()) if spath.exists() else {}
 
 
-@contextmanager
-def _locked_state(spath):
+@asynccontextmanager
+async def _locked_state(spath):
+    from asyncio import to_thread
     from fastcore.xtras import atomic_save, mkdir_private
     mkdir_private(spath.parent)
     with open(spath.with_suffix('.lock'), 'a+') as f:
-        fcntl.flock(f, fcntl.LOCK_EX)
-        try:
-            state = _load(spath)
-            before = json.dumps(state, sort_keys=True)
-            yield state
-            if not state.get('pages', {}).get('conts'): state.pop('pages', None)
-            cleaned = {k: v for k, v in state.items() if v}
-            if json.dumps(cleaned, sort_keys=True) == before: return
-            if cleaned:
-                with atomic_save(spath, 'w', private=True) as out: json.dump(cleaned, out)
-            else: spath.unlink(missing_ok=True)
-        finally: fcntl.flock(f, fcntl.LOCK_UN)
+        await to_thread(fcntl.flock, f, fcntl.LOCK_EX)
+        state = _load(spath)
+        before = json.dumps(state)
+        yield state
+        cleaned = {k: v for k, v in state.items() if v}
+        if (after := json.dumps(cleaned)) == before: return
+        if cleaned:
+            with atomic_save(spath, 'w', private=True) as out: out.write(after)
+        else: spath.unlink(missing_ok=True)
 
 
 def _emit(res, outdir):
@@ -57,86 +55,103 @@ def _emit(res, outdir):
     return 1 if res.get('isError') else 0
 
 
-async def _close(host, cfgdir, spath, outdir):
-    import httpx
-    from .core import resolve
-    saved, closed = _load(spath), {}
-    for h, handle in saved.get('sessions', {}).items():
-        if host and h != host: continue
-        try:
-            gw = _saved_gateway(saved, h, resolve(h, cfgdir))
-            await gw.attach()
-            await gw.aclose()
-            if gw.tr.sess: raise ValueError('gateway refused session termination')
-            closed[h] = handle
-        except (ValueError, OSError, httpx.HTTPError) as e: print(f"Skipped {h or 'default'}: {e}", file=sys.stderr)
-    with _locked_state(spath) as state:
-        sessions = state.get('sessions', {})
-        for h, handle in closed.items():
-            if sessions.get(h) == handle: del sessions[h]
-        if not sessions:
-            state.clear()
-            shutil.rmtree(outdir, ignore_errors=True)
-        elif state.get('host') not in sessions: state.pop('host', None)
-    print(f'closed {len(closed)} session(s)')
-    return 0
+class KernelClient:
+    "One agent's saved sessions on resident gateways. Each call opens and releases its own HTTP connection."
+    def __init__(self, agent=None, host='', cfgdir=None, quiet=False, maxout=None, cull_idle=None):
+        from fastcore.xdg import xdg_cache_home
+        from .mcp import AGENT_IDLE, MAXOUT
+        self.agent = agent or next((v for k in _AGENT_VARS if (v := os.environ.get(k))), 'default')
+        self.host, self.cfgdir = host, cfgdir or os.environ.get('CLIKERNEL_CFGDIR') or None
+        self.quiet = quiet or os.environ.get('CLIKERNEL_QUIET', '').lower() in ('1', 'true', 'yes')
+        if maxout is None:
+            maxout = int(v) if (v := os.environ.get('CLIKERNEL_MAXOUT')) else (_AGY_MAXOUT if os.environ.get('ANTIGRAVITY_CONVERSATION_ID') else MAXOUT)
+        self.maxout, self.cull_idle = maxout, AGENT_IDLE if cull_idle is None else cull_idle
+        base, aid = xdg_cache_home()/'clikernel', hashlib.sha256(self.agent.encode()).hexdigest()[:16]
+        self.spath, self.outdir = base/f'{aid}.json', base/'out'/aid
 
+    async def close(self):
+        "Terminate matching sessions. Return the number closed and any failure reasons by host."
+        import httpx
+        from .core import Gateway
+        closed, skipped = {}, {}
+        for h, handle in _load(self.spath).get('sessions', {}).items():
+            if self.host and h != self.host: continue
+            try:
+                gw = await Gateway.for_host(h, self.cfgdir, handle).attach()
+                if await gw.aclose(): closed[h] = handle
+                else: skipped[h] = 'gateway refused session termination'
+            except (ValueError, OSError, httpx.HTTPError) as e: skipped[h] = str(e)
+        async with _locked_state(self.spath) as state:
+            sessions = state.get('sessions', {})
+            for h, handle in closed.items():
+                if sessions.get(h) == handle: del sessions[h]
+            if not sessions:
+                state.clear()
+                shutil.rmtree(self.outdir, ignore_errors=True)
+            elif state.get('host') not in sessions: state.pop('host', None)
+        return len(closed), skipped
 
-def _saved_gateway(state, host, target):
-    from .core import Gateway
-    if sv := state.get('sessions', {}).get(host):
-        if sv[0] != target[0]: raise ValueError('gateway URL changed; restore the original settings and run ck close or use a different --agent')
-        return Gateway(*target, sess=sv[1], proto=sv[2])
+    @asynccontextmanager
+    async def _pages(self, tool):
+        async with _locked_state(self.spath) as state:
+            # A concurrent close may have removed the session. Only docs and list can overflow without one.
+            yield state.setdefault('pages', {}) if state or tool in ('docs', 'list_kernels') else {}
 
-
-async def _call_gateway(tool, kw, host, cfgdir, quiet, agent, cull_idle, spath):
-    import asyncio, httpx
-    from .core import Gateway, _is_local, resolve, session_defaults
-    from .mcp import HOSTED, _created, _stack
-
-    gw, opened, temporary = None, [], False
-    try:
-        with _locked_state(spath) as state:
-            if not host and tool not in HOSTED: host = state.get('host', '')
-            target = resolve(host, cfgdir)
-            url = target[0]
-            local = _is_local(host, url)
-            if gw := _saved_gateway(state, host, target): await gw.attach()
-            else:
-                temporary = True
-                gw = await Gateway(*target).initialize(session_defaults(cfgdir, quiet, local=local, agent=agent, cull_idle=cull_idle))
-                if tool == 'exec':
-                    r = await gw.call('create', kernel='py')
-                    if r.get('isError'): return r
-                    opened = _created(r['content'], quiet)
-                if tool != 'list_kernels':
-                    state.setdefault('sessions', {})[host] = [url, gw.tr.sess, gw.tr.proto]
-                    temporary = False
-        if tool == 'create' and local: kw = kw | dict(cwd=os.getcwd())
-        res = await gw.call(tool, **kw)
-        if opened and not res.get('isError'): res['content'] = _stack(opened + res['content'])
-        if not res.get('isError') and tool in ('create', 'use_kernel'):
-            with _locked_state(spath) as state:
-                if host in (state.get('sessions') or {}): state['host'] = host
-            if tool == 'create': res['content'] = _created(res['content'], quiet)
+    async def call(self, tool, **kwargs):
+        "Call a tool, starting Python on the first exec of a new session."
+        from .mcp import Pager, local_call
+        pager = Pager(self._pages(tool), self.maxout, lambda: self.outdir)
+        local, note = await local_call(tool, kwargs, self.cfgdir, self.quiet, pager)
+        if local is not None: return local
+        res = await self._remote(tool, kwargs)
+        res['content'] = await pager.cap(res['content'], note)
         return res
-    except (KeyboardInterrupt, asyncio.CancelledError):
-        if gw is not None and not temporary: await gw.cancel()
-        raise
-    except httpx.ConnectError:
-        msg = (f'no resident jupygate gateway found at {url}; start one with `jupygate` or `jupygate service install`'
-            if local and not host else f'could not connect to gateway {host or url} at {url}')
-        raise RuntimeError(msg) from None
-    except httpx.HTTPError as e:
-        if gw is None or temporary or not isinstance(e, httpx.HTTPStatusError) or e.response.status_code != 404:
-            raise RuntimeError(str(e)) from None
-        with _locked_state(spath) as current:
-            sessions = current.get('sessions', {})
-            if sessions.get(host) == state['sessions'][host]: del sessions[host]
-        raise RuntimeError(f'gateway session lost at {url}; use ck create or ck use to select a kernel') from None
-    finally:
-        if gw is not None:
-            with suppress(Exception): await (gw if temporary else gw.tr).aclose()
+
+    async def _remote(self, tool, args):
+        import asyncio, httpx
+        from .core import Gateway, session_defaults
+        from .mcp import HOSTED, _created, _stack
+
+        gw, handle, opened = None, None, []
+        try:
+            async with _locked_state(self.spath) as state:
+                host = self.host or ('' if tool in HOSTED else state.get('host', ''))
+                handle = state.get('sessions', {}).get(host)
+                gw = Gateway.for_host(host, self.cfgdir, handle)
+                if handle: await gw.attach()
+                else:
+                    await gw.initialize(session_defaults(self.cfgdir, self.quiet, local=gw.local, agent=self.agent, cull_idle=self.cull_idle))
+                    if tool == 'exec':
+                        r = await gw.call('create', kernel='py')
+                        if r.get('isError'): return r
+                        opened = _created(r['content'], self.quiet)
+                    if tool != 'list_kernels': state.setdefault('sessions', {})[host] = handle = gw.handle
+            if tool == 'create' and gw.local: args['cwd'] = os.getcwd()
+            res = await gw.call(tool, **args)
+            if res.get('isError'): return res
+            if opened: res['content'] = _stack(opened + res['content'])
+            if tool in ('create', 'use_kernel'):
+                async with _locked_state(self.spath) as state:
+                    if state.get('sessions', {}).get(host) == handle: state['host'] = host
+                if tool == 'create': res['content'] = _created(res['content'], self.quiet)
+            return res
+        except (KeyboardInterrupt, asyncio.CancelledError):
+            if handle: await gw.cancel()
+            raise
+        except httpx.ConnectError:
+            msg = (f'no resident jupygate gateway found at {gw.url}; start one with `jupygate` or `jupygate service install`'
+                if gw.local and not host else f'could not connect to gateway {host or gw.url} at {gw.url}')
+            raise RuntimeError(msg) from None
+        except httpx.HTTPError as e:
+            if not handle or not isinstance(e, httpx.HTTPStatusError) or e.response.status_code != 404:
+                raise RuntimeError(str(e)) from None
+            async with _locked_state(self.spath) as state:
+                sessions = state.get('sessions', {})
+                if sessions.get(host) == handle: del sessions[host]
+            raise RuntimeError(f'gateway session lost at {gw.url}; use ck create or ck use to select a kernel') from None
+        finally:
+            if gw is not None:
+                with suppress(Exception): await (gw.detach() if handle else gw.aclose())
 
 
 @warm_parse(pos=['cmd', 'arg'])
@@ -154,48 +169,20 @@ def main(
     "Run a one-shot command against a persistent kernel on a resident `jupygate` gateway."
     import asyncio
     from fastcore.script import CliError
-    from fastcore.xdg import xdg_cache_home
-    from .core import read_docs
-    from .mcp import AGENT_IDLE, MAXOUT, _CONT_RE, _cap_images, _cap_text, _check_cell, _cont_page
-
-    agent = agent or next((v for k in _AGENT_VARS if (v := os.environ.get(k))), 'default')
-    quiet = Quiet or os.environ.get('CLIKERNEL_QUIET', '').lower() in ('1', 'true', 'yes')
-    if maxout is None:
-        maxout = int(v) if (v := os.environ.get('CLIKERNEL_MAXOUT')) else (_AGY_MAXOUT if os.environ.get('ANTIGRAVITY_CONVERSATION_ID') else MAXOUT)
-    cfgdir = cfgdir or os.environ.get('CLIKERNEL_CFGDIR') or None
-    cull_idle = AGENT_IDLE if cull_idle is None else cull_idle
-    base, aid = xdg_cache_home()/'clikernel', hashlib.sha256(agent.encode()).hexdigest()[:16]
-    spath, outdir = base/f'{aid}.json', base/'out'/aid
-
-    def cap_and_emit(res, note='', create_ok=False):
-        delta = {}
-        res['content'] = _cap_text(_cap_images(res['content']), delta, outdir, maxout, note)
-        if delta.get('conts'):
-            with _locked_state(spath) as state:
-                if create_ok or spath.exists():
-                    p = state.setdefault('pages', {})
-                    p.setdefault('conts', {}).update(delta['conts'])
-                    p['last'] = delta['last']
-        return _emit(res, outdir)
 
     if cmd in ('docs', 'list', 'close') and arg is not None: raise CliError(f'{cmd} takes no positional argument')
-    if cmd == 'close': return asyncio.run(_close(host, cfgdir, spath, outdir))
-    if cmd == 'docs': return cap_and_emit(dict(content=[dict(type='text', text=f'𝍁{read_docs(cfgdir)}𝍁')]), create_ok=True)
-
-    note = ''
+    client = KernelClient(agent, host, cfgdir, Quiet, maxout, cull_idle)
+    if cmd == 'close':
+        count, skipped = asyncio.run(client.close())
+        for h, reason in skipped.items(): print(f"Skipped {h or 'default'}: {reason}", file=sys.stderr)
+        print(f'closed {count} session(s)')
+        return 0
     if cmd == 'exec':
         if arg is None and sys.stdin.isatty(): raise CliError('no code provided: pass CODE or pipe stdin')
-        code = sys.stdin.read() if arg in (None, '-') else arg
-        if m := _CONT_RE.match(code.strip()):
-            with _locked_state(spath) as state: res = _cont_page(state.setdefault('pages', {}), maxout, m[1])
-            return _emit(res, outdir)
-        err, note = _check_cell(code, quiet)
-        if err: return _emit(dict(isError=True, content=[dict(type='text', text=err)]), outdir)
-        kw = dict(code=code)
+        kw = dict(code=sys.stdin.read() if arg in (None, '-') else arg)
     elif cmd == 'create': kw = dict(kernel=arg or 'py', autoclose=autoclose)
     elif cmd == 'use' and not arg: raise CliError('use requires a kernel ID or prefix')
     else: kw = dict(kernel=arg) if arg else {}
-
-    try: res = asyncio.run(_call_gateway(_TOOLS.get(cmd, str(cmd)), kw, host, cfgdir, quiet, agent, cull_idle, spath))
+    try: res = asyncio.run(client.call(_TOOLS.get(cmd, str(cmd)), **kw))
     except (ValueError, RuntimeError) as e: raise CliError(str(e)) from None
-    return cap_and_emit(res, note, create_ok=(cmd == 'list'))
+    return _emit(res, client.outdir)

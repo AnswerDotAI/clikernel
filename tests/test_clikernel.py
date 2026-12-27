@@ -119,7 +119,7 @@ def test_config_and_gateway():
             (cfgd/'extra-docs'/'guide.py').write_text('"""Guide body."""\nx = 1\n')
             docs_txt = read_docs(cfgd)
             assert docs_txt.startswith('# clikernel\n\n') and '# guide.py\n\nGuide body.' in docs_txt and '# note.md\n\nhello' in docs_txt
-            assert boot_calls()[:2] == ('docs()', 'doc(pysk)')
+            assert boot_calls()[0] == 'doc(pysk)'
 
             with modified_env('CLIKERNEL_HOST', 'JUPYGATE_URL'): assert resolve() == (DEFAULT_URL, os.environ.get('CLIKERNEL_TOKEN'), True)
             assert resolve('http://h:1/p') == ('http://h:1/p', os.environ.get('CLIKERNEL_TOKEN'), True)
@@ -235,7 +235,7 @@ def test_router_and_stream_cli():
                 assert old['result']['protocolVersion'] == init['result']['protocolVersion']
 
                 created = await text('create', kernel='py')
-                assert 'ready' in created and 'docs()' in created
+                assert 'ready' in created and '`docs`' in created
                 assert await text('exec', code='base') == '42'
 
                 assert 'ready' in await text('create', kernel='py', host='alt')

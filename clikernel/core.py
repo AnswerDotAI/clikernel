@@ -65,6 +65,7 @@ class Gateway:
         "Send a JSON-RPC request and return its `result`, raising `RuntimeError` on JSON-RPC errors."
         self._id += 1
         r = await self.tr.send(jreq(method, self._id, **params))
+        if r is None: raise RuntimeError('gateway request cancelled')
         if 'error' in r: raise RuntimeError(f"{r['error']['code']}: {r['error']['message']}")
         return r['result']
 
@@ -114,10 +115,31 @@ class Gateway:
         if r.get('isError'): raise RuntimeError(t)
         return t
 
-    async def aclose(self) -> None:
-        "Send HTTP DELETE to terminate the gateway session and close the HTTP transport."
-        try: await self.tr.delete()
-        finally: await self.tr.aclose()
+    @property
+    def handle(self):
+        "The URL, session ID and protocol version needed to resume this session, without credentials."
+        return [self.url, self.tr.sess, self.tr.proto]
+
+    @classmethod
+    def for_host(cls, host='', cfgdir=None, handle=None):
+        "Resolve the current credentials for a new or saved gateway. Call initialize or attach before use."
+        url, token, verify = resolve(host, cfgdir)
+        if handle and handle[0] != url: raise ValueError('gateway URL changed; restore the original settings and run ck close or use a different --agent')
+        sess, proto = handle[1:] if handle else (None, None)
+        gw = cls(url, token, verify, sess, proto)
+        gw.local = _is_local(host, url)
+        return gw
+
+    async def detach(self):
+        "Close the HTTP transport without ending the session."
+        await self.tr.aclose()
+
+    async def aclose(self) -> bool:
+        "Close the transport and return whether the gateway session ended or was already missing."
+        try:
+            await self.tr.delete()
+            return self.tr.sess is None
+        finally: await self.detach()
 
 
 async def default_gateway(
@@ -196,9 +218,9 @@ def read_docs(
     return '\n\n'.join(sections)
 
 
-def boot_calls() -> tuple[str, ...]: # Parallel MCP `docs()` and kernel `doc(...)` bootstrap calls
-    "Return the standard `docs()` and kernel `doc(...)` bootstrap calls."
-    return ('docs()', 'doc(pysk)', 'doc(edsk)', 'doc(dsk)', 'doc(exh)', 'doc(rgsk)', 'list_pyskills()')
+def boot_calls() -> tuple[str, ...]: # Kernel `doc(...)` and `list_pyskills()` bootstrap calls
+    "Return the standard kernel bootstrap calls; the `docs` MCP tool is separate."
+    return ('doc(pysk)', 'doc(edsk)', 'doc(dsk)', 'doc(exh)', 'doc(rgsk)', 'list_pyskills()')
 
 
 def startup_src(
