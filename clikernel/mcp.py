@@ -15,7 +15,7 @@ import asyncio, httpx, json, re, secrets, signal, sys, tempfile, time
 from fastcore.basics import first
 from fastcore.script import call_parse, store_true
 from mcpmini.core import MCPServer, jerr, jresp, serve_stdio
-from .core import Gateway, default_gateway, is_uds, read_docs, resolve, session_defaults, _identity
+from .core import Gateway, default_gateway, _is_local, read_docs, resolve, session_defaults, _identity
 from .rules import scan
 
 __all__ = ['Router', 'main', 'hook', 'agent_input', 'HOST_PARAM', 'HOSTED', 'MAXOUT', 'AGENT_IDLE', 'AGENT_KERNEL']
@@ -157,7 +157,7 @@ class Router:
             else:
                 if host:
                     s = Gateway(*resolve(host, self.cfgdir))
-                    local = is_uds(s.url)
+                    local = _is_local(host, s.url)
                 else:
                     parent = await self.session()
                     s, local = Gateway(parent.url, parent.token, parent.verify), parent.local

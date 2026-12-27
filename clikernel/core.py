@@ -29,6 +29,7 @@ DEFAULT_URL = 'http://127.0.0.1:8787'
 
 def _identity(): return dict(name='clikernel', version=version('clikernel'))
 def is_uds(url): return bool(split_uds_url(url)[1])
+def _is_local(host, url): return not (host or os.environ.get('CLIKERNEL_HOST')) or is_uds(url)
 
 
 class Gateway:
@@ -126,9 +127,9 @@ async def default_gateway(
 ) -> tuple[Gateway, object]: # `(gateway, child)` where `child` is `None` if an existing gateway was reused
     "Return an initialized `Gateway` and any newly spawned child process (which the caller must stop)."
     u, token, verify = resolve('', cfgdir)
+    d = session_defaults(cfgdir, quiet, local=_is_local('', u))
     if os.environ.get('CLIKERNEL_HOST'):
-        return await Gateway(u, token, verify).initialize(session_defaults(cfgdir, quiet, local=is_uds(u))), None
-    d = session_defaults(cfgdir, quiet, local=True)
+        return await Gateway(u, token, verify).initialize(d), None
     try: return await Gateway(url or u, token, verify).initialize(d), None
     except httpx.ConnectError:
         child = start_gateway()
