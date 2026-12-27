@@ -2,6 +2,13 @@
 
 <!-- do not remove -->
 
+## 0.2.34
+
+### Breaking Changes
+
+- Stop ck from replaying cells after losing a session or kernel ([#88](https://github.com/AnswerDotAI/clikernel/pull/88)), thanks to [@jph00](https://github.com/jph00)
+
+
 ## 0.2.33
 
 ### Bug Fixes
