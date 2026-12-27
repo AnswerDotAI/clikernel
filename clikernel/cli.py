@@ -7,14 +7,13 @@ Running without `--kernel` creates a Python kernel and stops it on `exit`/`quit`
 # - order: 3
 # - title: Stream protocol CLI
 
-import asyncio, secrets, signal, string, sys, termios, threading, traceback, tty
+import asyncio, secrets, signal, sys, termios, threading, traceback, tty
 
 from fastcore.script import call_parse
 from .mcp import Router
 
 __all__ = ['main', 'serve_stream']
 
-_ALPHANUM = string.ascii_letters + string.digits
 _MULTILINE = "--"
 _MARKER = "loading complete. session delimiter:"
 _EXITS = ('exit', 'exit()', 'quit', 'quit()')
@@ -26,9 +25,6 @@ Multiline request (any multi-line cell, including %% cell magics), shown indente
     {delim}
 No IPython prompt, no %cpaste, no invented terminators. A blank line is an empty request, so it doubles as an idle poll. Send 'exit' to end; a fresh process is the restart.
 </stream-protocol>"""
-
-
-def _new_delim(): return "--" + ''.join(secrets.choice(_ALPHANUM) for _ in range(5))
 
 
 def _read_block(stdin, delim):
@@ -127,7 +123,7 @@ def serve_stream(
     "Serve delimiter-framed requests on stdin/stdout, disabling TTY echo and canonical line buffering while active."
     output_state = _tty_clear(sys.__stdout__, tty.OFLAG, termios.ONLCR)
     echo_state = _tty_clear(sys.stdin, tty.LFLAG, termios.ECHO | termios.ICANON, {termios.VMIN: 1, termios.VTIME: 0})
-    delim = _new_delim()
+    delim = _MULTILINE + secrets.token_hex(4)
     print(info, flush=True)
     print(_PROTOCOL.format(delim=delim), flush=True)
     print(_MARKER, flush=True)
