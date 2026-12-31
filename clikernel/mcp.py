@@ -8,7 +8,7 @@ Before forwarding `exec`, the router intercepts `%cont` / `%cont <id>` to page t
 # - title: MCP router and hooks
 
 from collections import defaultdict
-from contextlib import nullcontext, suppress
+from contextlib import asynccontextmanager, suppress
 from pathlib import Path
 import asyncio, httpx, json, re, secrets, signal, sys, tempfile, time
 
@@ -153,7 +153,7 @@ class Router:
         self.cfgdir, self.quiet, self.maxout, self.url, self.agent_idle = cfgdir, quiet, maxout, url, agent_idle
         self.sessions, self.cur, self.inflight, self.child = {}, {}, {}, None
         self._tmpdir, self._out_seq, self._pages = None, 0, defaultdict(dict)
-        self._locks, self._last_used, self._reaper = defaultdict(asyncio.Lock), {}, None
+        self._locks, self._reaper = defaultdict(asyncio.Lock), None
         self._local = MCPServer(**_identity())
 
     async def session(
@@ -179,22 +179,30 @@ class Router:
                 await s.initialize(session_defaults(self.cfgdir, self.quiet, local=local, agent=agent))
             self.sessions[key] = s
             if agent is not None:
-                self._last_used[key] = time.monotonic()
+                s.last_used = time.monotonic()
                 if self.agent_idle and (self._reaper is None or self._reaper.done()):
                     self._reaper = asyncio.create_task(self._reap_agents())
             return s
 
+    def _remove_session(self, key):
+        del self.sessions[key]
+        agent = key[1]
+        if agent is not None and not any(a == agent for _,a in self.sessions): self._pages.pop(agent, None)
+
+    @asynccontextmanager
+    async def _agent_pages(self, agent):
+        "Look up the current store when paging: a retry can replace the last session."
+        yield self._pages[agent]
+
     async def _reap_agents(self):
-        while self._last_used:
+        while agents := [key for key in self.sessions if key[1] is not None]:
             await asyncio.sleep(min(60, self.agent_idle / 2))
             cutoff = time.monotonic() - self.agent_idle
-            for key in [k for k, t in list(self._last_used.items()) if t <= cutoff]:
-                if any(v is self.sessions.get(key) for v in self.inflight.values()): continue
-                s = self.sessions.pop(key, None)
-                self._last_used.pop(key, None)
-                if not any(a == key[1] for _, a in self.sessions): self._pages.pop(key[1], None)
-                if s is not None:
-                    with suppress(Exception): await s.aclose()
+            for key in agents:
+                s = self.sessions.get(key)
+                if s is None or s.last_used > cutoff or s in self.inflight.values(): continue
+                self._remove_session(key)
+                with suppress(Exception): await s.aclose()
 
     async def tools(self) -> list[dict]:
         "Return local gateway tools with `host` added to `HOSTED` tools, `create.kernel` enum unconstrained, and the local `docs` tool."
@@ -215,7 +223,7 @@ class Router:
         return str(self._out_seq)
 
     async def _discard(self, key, s):
-        if self.sessions.get(key) is s: del self.sessions[key]
+        if self.sessions.get(key) is s: self._remove_session(key)
         with suppress(Exception): await s.detach()
 
     async def _send(self, key, msg=None):
@@ -231,7 +239,7 @@ class Router:
                 await self._discard(key, s)
                 if retry: raise
             finally:
-                if key[1] is not None and key in self.sessions: self._last_used[key] = time.monotonic()
+                if key[1] is not None: s.last_used = time.monotonic()
 
     async def _current_kernel(self, key):
         if not (s := self.sessions.get(key)): return
@@ -263,7 +271,7 @@ class Router:
         id, params = msg['id'], msg['params']
         tool, args = params['name'], params.setdefault('arguments', {})
         agent = args.pop('agent', None) or None
-        pager = Pager(nullcontext(self._pages[agent]), self.maxout, self._outdir, self._next_oid)
+        pager = Pager(self._agent_pages(agent), self.maxout, self._outdir, self._next_oid)
         local, note = await local_call(tool, args, self.cfgdir, self.quiet, pager)
         if local is not None: return jresp(id, local)
         cwd = args.pop('cwd', None) if tool == 'exec' else None
